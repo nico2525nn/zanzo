@@ -27,6 +27,13 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 
+# 画面を試すとき用。まとめ直しをしないので、直してから動かすまでが速い。配らない
+[profile.quick]
+inherits = "screen"
+lto = "off"
+codegen-units = 256
+incremental = true
+
 [profile.dev.package."*"]
 opt-level = 2
 

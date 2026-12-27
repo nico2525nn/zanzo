@@ -11,8 +11,9 @@ P=${SCRIPT:-run}.ps1
 B=target/x86_64-pc-windows-gnu/release
 # 故障の検査だけは、わざと壊せる版を使う
 case "$SCRIPT" in fault|mic|jitter) [ -n "$SKIP_BUILD" ] || cargo build -q --release -p zanzo-engine --features faults --target x86_64-pc-windows-gnu --target-dir target/faults; B=target/faults/x86_64-pc-windows-gnu/release; SKIP_BUILD=1;; esac
-UI=target/screen/x86_64-pc-windows-gnu/screen/zanzo-ui.exe
-[ -n "$SKIP_BUILD" ] || { cargo build -q --release -p zanzo-engine --target x86_64-pc-windows-gnu && cargo build -q --release -p zanzo-core --example fill --target x86_64-pc-windows-gnu & cargo build -q --profile screen -p zanzo-ui --target x86_64-pc-windows-gnu --target-dir target/screen; wait; }
+# 作り直すときは、すぐ終わる作り方の画面を使う。重さは配る版（SKIP_BUILD）で見る
+UI=target/screen/x86_64-pc-windows-gnu/$([ -n "$SKIP_BUILD" ] && echo screen || echo quick)/zanzo-ui.exe
+[ -n "$SKIP_BUILD" ] || { cargo build -q --release -p zanzo-engine --target x86_64-pc-windows-gnu && cargo build -q --release -p zanzo-core --example fill --target x86_64-pc-windows-gnu & cargo build -q --profile quick -p zanzo-ui --target x86_64-pc-windows-gnu --target-dir target/screen; wait; }
 ssh $Q $H "del /q zanzo-dev\\out\\done & mkdir zanzo-dev & schtasks /delete /f /tn ZanzoDev" >/dev/null 2>&1 || true
 for f in "$P" idle.ps1; do (printf '\357\273\277'; cat "tools/dev/$f") > "target/$f"; done
 scp $Q $B/zanzo.exe $B/zanzo-cli.exe $B/zanzo-testcard.exe $UI target/x86_64-pc-windows-gnu/release/examples/fill.exe "target/$P" target/idle.ps1 $([ -f target/dist/ZanzoSetup.exe ] && echo target/dist/ZanzoSetup.exe) $H:$D/ 2>/dev/null
