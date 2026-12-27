@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 use zanzo_core::clip::Clip;
-use zanzo_core::config::Config;
+use zanzo_core::config::{Action, Config};
 use zanzo_core::media::{Media, ReadAt};
 use zanzo_core::mp4::Virtual;
 use zanzo_core::protocol::Status;
@@ -411,23 +411,12 @@ fn recall() -> Option<HashMap<String, Kept>> {
     Some(std::fs::read_to_string(path).ok()?.lines().filter_map(line).collect())
 }
 
-/// 設定画面で変えている内容。
-pub struct Draft {
-    pub config: Config,
-}
-
 #[allow(clippy::field_reassign_with_default)] // TextEdit は Drop を持つので、まとめて書けない
 pub fn edit(s: impl Into<String>) -> TextEdit {
     let mut e = TextEdit::default();
     e.text = s.into();
     e.set_caret(e.text.len());
     e
-}
-
-impl Draft {
-    pub fn new(c: &Config) -> Self {
-        Self { config: c.clone() }
-    }
 }
 
 #[derive(Default)]
@@ -488,9 +477,10 @@ pub struct State {
     pub doomed: bool,
     pub naming: Option<TextEdit>,
     /// どのキーの設定を待っているか。
-    pub capturing: Option<usize>,
+    pub capturing: Option<Action>,
 
-    pub draft: Draft,
+    /// 設定画面で変えている内容。
+    pub draft: Config,
     pub waker: Option<Waker>,
     pub clock: f64,
     pub seen: Seen,
@@ -511,7 +501,7 @@ impl State {
     pub fn new(config: Config) -> Self {
         Self {
             page: Page::Edit,
-            draft: Draft::new(&config),
+            draft: config.clone(),
             config,
             broken: None,
             reel: None,
@@ -584,7 +574,7 @@ impl State {
     pub fn configure(&mut self, c: anyhow::Result<Config>) {
         match c {
             Ok(c) => {
-                self.draft = Draft::new(&c);
+                self.draft = c.clone();
                 self.config = c;
                 self.broken = None;
             }

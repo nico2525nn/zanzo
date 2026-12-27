@@ -8,7 +8,7 @@ audio|encoder) SCRIPT=fault $W -Fault $([ $c = audio ] && echo audio@8+12 || ech
 games) SCRIPT=games $W; $L | grep -a '録画=\|saved\|failed\|終了した\|recording\|audio:\|settings'
   find target/pc/out/clips -name '*.mp4' | while read -r f; do echo "$f"; ffmpeg -nostdin -hide_banner -i "$f" -af volumedetect -f null - 2>&1 | grep max_volume; done;;
 mic) SCRIPT=mic $W; $L | grep -a 'CPU:\|録画=\|保存\|終了\|mic\|audio:\|コピー'; clips; python3 tools/dev/check.py target/pc/out/shared.mp4;;
-jitter) SCRIPT=jitter $W -Tries off,none -Rounds 3 -Secs 8 -Card --full_--uncapped_--load_75; python3 tools/dev/jitter.py;;
+jitter) SCRIPT=jitter $W -Rounds 3 -Secs 8 -Card --full_--uncapped_--load_75; python3 tools/dev/jitter.py;;
 switch) SCRIPT=switch $W; $L | grep -a '前面\|だけ\|保存\|終了\|switching\|recording';;
 run) $W; $L | grep -a 'save ms\|aved\|trouble\|CPU\|audio:\|setting' | head; clips;;
 long) SCRIPT=ui $W -Long; $L | grep -a 'コピー\|前面\|CPU\|送れない\|残\|shrink' | head -40; ffprobe -v error -show_entries stream=codec_name,width,height,r_frame_rate,duration,bit_rate -of csv=p=0 target/pc/out/shared.mp4; cp target/pc/out/shared.mp4 target/; mkdir -p target/shots; cp target/pc/out/*.png target/shots/;;

@@ -166,17 +166,9 @@ fn load(video: &Path) -> Result<Media> {
 }
 
 impl Drift {
-    /// Steam のログと、見張りツールが残した履歴を読む。`utc_offset` は日本なら 32400 秒。
-    pub fn read(steam: &Path, history: Option<&Path>, utc_offset: i64) -> Self {
+    /// Steam のログを読む。`utc_offset` は日本なら 32400 秒。
+    pub fn read(steam: &Path, utc_offset: i64) -> Self {
         let mut d = Self::default();
-        if let Some(text) = history.and_then(|p| fs::read(p).ok()) {
-            for l in String::from_utf8_lossy(&text).lines() {
-                let c: Vec<&str> = l.trim_start_matches('\u{feff}').split('\t').collect();
-                if let [t, _, _, adj, ..] = c[..] {
-                    d.add(t, adj, utc_offset);
-                }
-            }
-        }
         for name in ["streaming_log.previous.txt", "streaming_log.txt"] {
             let Ok(text) = fs::read(steam.join("logs").join(name)) else { continue };
             for l in String::from_utf8_lossy(&text).lines() {
@@ -232,12 +224,29 @@ pub struct Tally {
     pub failed: Vec<String>,
 }
 
-/// ゲームの名前。Steam のクリップには番号しか入っていない。
-fn title(app: u64) -> String {
-    match app {
-        1_172_470 => "Apex Legends".into(),
-        n => format!("Steam {n}"),
-    }
+/// ゲームの名前。Steam のクリップには番号しか入っていないので、入れてあるゲームの記録から探す。
+fn title(steam: &Path, app: u64) -> String {
+    let folders = fs::read_to_string(steam.join("steamapps/libraryfolders.vdf")).unwrap_or_default();
+    let others = folders.lines().filter_map(|l| entry(l, "path")).map(|p| PathBuf::from(p.replace("\\\\", "\\")));
+    let found = std::iter::once(steam.to_path_buf()).chain(others).find_map(|l| {
+        let text = fs::read_to_string(l.join(format!("steamapps/appmanifest_{app}.acf"))).ok()?;
+        value(&text, "name").map(plain_name)
+    });
+    found.unwrap_or_else(|| format!("Steam {app}"))
+}
+
+/// Steam の記録の1行（`"name"  "Apex Legends"`）が `key` のものなら、その値。
+fn entry<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let mut p = line.trim().split('"');
+    p.nth(1)?.eq_ignore_ascii_case(key).then(|| p.nth(1)).flatten()
+}
+/// Steam の記録（`"name"  "Apex Legends"` が並ぶ）から値を取る。
+pub fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines().find_map(|l| entry(l, key))
+}
+/// 商標の印を除いた名前。フォルダの名前にもなる。
+pub fn plain_name(name: &str) -> String {
+    name.replace(['™', '®', '©'], "").trim().into()
 }
 
 /// 全部を調べる。`go` なら、まだのものを取り込む。1本ごとに `step` を呼び、`false` ならやめる。
@@ -251,7 +260,7 @@ pub fn run(steam: &Path, shelf: &Shelf, drift: &Drift, go: bool, only: Option<&s
     }
     for f in new {
         let sound = if go {
-            import(&f, shelf, &title(f.app), drift).map(|(_, s)| s)
+            import(&f, shelf, &title(steam, f.app), drift).map(|(_, s)| s)
         } else {
             Ok(f.recorded_ms.map_or(Sound::Unknown, |ms| drift.at(ms)))
         };

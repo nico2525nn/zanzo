@@ -1,5 +1,5 @@
 # マイクの検査。faults 付きの版で、届いた音を毎秒の合図に差し替える。部屋の音は残さない。
-$d="$env:USERPROFILE\zanzo-dev"; $env:ZANZO_HOME="$d\home"; $env:ZANZO_PIPE='test'; $env:ZANZO_TRY='micbeep'; $env:ZANZO_TRACE='1'; $o="$d\out"
+$d="$env:USERPROFILE\zanzo-dev"; $env:ZANZO_HOME="$d\home"; $env:ZANZO_PIPE='test'; $env:ZANZO_MIC_BEEP='1'; $env:ZANZO_TRACE='1'; $o="$d\out"
 Remove-Item $o,"$d\home" -Recurse -Force -EA 0; mkdir $o,"$d\home" | Out-Null
 Start-Transcript "$o\log.txt" | Out-Null
 . "$d\idle.ps1"; if($busy){ Stop-Transcript | Out-Null; 'done' | Set-Content "$o\done"; exit }

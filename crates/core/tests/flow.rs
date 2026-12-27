@@ -708,7 +708,7 @@ fn steam_clips_come_in_with_their_sound_fixed() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].app, 1_172_470);
     assert_eq!(found[0].name.as_deref(), Some("エーペックスレジェンズ - 2026-12-25 23:38:10"));
-    let drift = Drift::read(&steam, None, 32_400);
+    let drift = Drift::read(&steam, 32_400);
     assert_eq!(drift.len(), 1);
     let root = d.0.join("clips");
     let (c, sound) = steam::import(&found[0], &shelf(&root), "Apex Legends", &drift).unwrap();
@@ -727,6 +727,26 @@ fn steam_clips_come_in_with_their_sound_fixed() {
     let again = steam::scan(&lib[0]);
     let (c, _) = steam::import(&again[0], &shelf(&root), "Apex Legends", &Drift::default()).unwrap();
     assert_eq!(frames(&c.path()).len(), 360);
+}
+
+/// クリップには番号しかない。別のドライブに入れたゲームでも、名前を見つける。
+#[test]
+fn steam_clips_get_the_name_of_their_game() {
+    let d = Dir::new("title");
+    let steam = steam_clip(&d.0, &sample(&d.0, 4), 0.0);
+    let other = d.0.join("other");
+    let games = || clip::list(&shelf(&d.0.join("clips"))).unwrap().into_iter().map(|c| c.info.game).collect::<Vec<_>>();
+    let import = |to: &str| steam::run(&steam, &shelf(&d.0.join(to)), &Drift::default(), true, None, |_| true).unwrap();
+    assert_eq!(import("unknown").done, 1);
+    assert_eq!(clip::list(&shelf(&d.0.join("unknown"))).unwrap()[0].info.game, "Steam 1172470");
+    for p in [&steam, &other] {
+        fs::create_dir_all(p.join("steamapps")).unwrap();
+    }
+    fs::write(steam.join("steamapps/libraryfolders.vdf"), format!("\"0\"\n{{\n\t\"path\"\t\t\"{}\"\n}}", other.display())).unwrap();
+    fs::write(other.join("steamapps/appmanifest_1172470.acf"), "\"appid\"\t\"1172470\"\n\"name\"\t\t\"Apex Legends™\"\n").unwrap();
+    assert_eq!(import("clips").done, 1);
+    assert_eq!(games(), ["Apex Legends"]);
+    assert_eq!(import("clips").already, 1);
 }
 
 /// `ZANZO_STEAM_CLIP=<クリップのフォルダ>` を渡すと、実物でも確かめる。

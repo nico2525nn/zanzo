@@ -8,31 +8,23 @@ use anyhow::{Context, Result, bail};
 use std::fs::File;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+use windows::core::{HSTRING, PCWSTR, w};
 use zanzo_core::clip::{Clip, New};
-use zanzo_core::config::{Config, parse_hotkey};
+use zanzo_core::config::{Action, Config, EQUALS, parse_hotkey};
 use zanzo_core::media::Media;
 use zanzo_core::protocol::{Event, Health, Request, Status};
 use zanzo_core::{SECOND, Ticks, ring, tf};
-use zanzo_pc::{games, paths};
+use zanzo_pc::{games, paths, window};
 
 const TRAY: u32 = WM_APP + 1;
 const RELOAD: u32 = WM_APP + 2;
 const FREE: u32 = WM_APP + 3;
 const TICK: usize = 1;
-const SAVE: i32 = 1;
-const OVERLAY: i32 = 2;
-const MARK: i32 = 3;
-const COPY: i32 = 4;
 const MENU_OPEN: usize = 1;
 const MENU_SETTINGS: usize = 2;
 const MENU_QUIT: usize = 3;
@@ -130,12 +122,12 @@ fn job(a: &mut App, f: impl FnOnce() + Send + 'static) {
 unsafe extern "system" fn procedure(hwnd: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match m {
-            WM_HOTKEY => match w.0 as i32 {
-                SAVE => save_last(),
-                OVERLAY => open(),
-                MARK => mark(),
-                COPY => copy_last(),
-                _ => {}
+            WM_HOTKEY => match Action::ALL.into_iter().find(|a| *a as usize == w.0) {
+                Some(Action::Save) => save_last(),
+                Some(Action::Open) => open(),
+                Some(Action::Mark) => mark(),
+                Some(Action::Copy) => copy_last(),
+                None => {}
             },
             WM_TIMER => {
                 look();
@@ -145,8 +137,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             // エクスプローラーが起動し直すと、アイコンが消える
             m if m != 0 && m == TASKBAR.load(Relaxed) => tray(hwnd, NIM_ADD, None),
             RELOAD => keys(hwnd),
-            FREE => [SAVE, OVERLAY, MARK, COPY].into_iter().for_each(|id| {
-                UnregisterHotKey(Some(hwnd), id).ok();
+            FREE => Action::ALL.into_iter().for_each(|a| {
+                UnregisterHotKey(Some(hwnd), a as i32).ok();
             }),
             TRAY if l.0 as u32 == WM_LBUTTONUP => open(),
             TRAY if l.0 as u32 == WM_RBUTTONUP => menu(hwnd),
@@ -159,7 +151,6 @@ unsafe extern "system" fn procedure(hwnd: HWND, m: u32, w: WPARAM, l: LPARAM) ->
     LRESULT(0)
 }
 
-/// ホットキーを登録し直す。使えないキーは知らせて、設定が変わるまで覚えておく。
 /// 録画中のゲームが前面にあるか。
 fn playing(a: &App) -> bool {
     a.recorder.as_ref().is_some_and(|r| r.window == unsafe { GetForegroundWindow() }.0 as isize)
@@ -177,6 +168,7 @@ fn follow_game() {
     keys(hwnd);
 }
 
+/// ホットキーを登録し直す。使えないキーは知らせて、設定が変わるまで覚えておく。
 fn keys(hwnd: HWND) {
     let (k, inside) = {
         let mut a = app();
@@ -184,7 +176,8 @@ fn keys(hwnd: HWND) {
         (a.config.keys.clone(), a.in_game)
     };
     let mut bad = Vec::new();
-    for (id, text) in [(SAVE, &k.save_last), (OVERLAY, &k.overlay), (MARK, &k.mark), (COPY, &k.copy_last)] {
+    for action in Action::ALL {
+        let (id, text) = (action as i32, k.get(action));
         unsafe { UnregisterHotKey(Some(hwnd), id) }.ok();
         if text.trim().is_empty() {
             continue;
@@ -196,17 +189,17 @@ fn keys(hwnd: HWND) {
                     m |= f;
                 }
             }
-            let key = if text.trim().ends_with('=') { zanzo_pc::equals_key() } else { h.key };
+            let key = if h.key == EQUALS { zanzo_pc::equals_key() } else { h.key };
             unsafe { RegisterHotKey(Some(hwnd), id, m, key) }?;
             // 画面を開くキー以外は、ゲームの外では使わない。取れることだけを確かめて、すぐ放す
-            if id != OVERLAY && !inside {
+            if action != Action::Open && !inside {
                 unsafe { UnregisterHotKey(Some(hwnd), id) }.ok();
             }
             Ok(())
         });
         if let Err(e) = ok {
             log(&format!("hotkey {text}: {e:#}"));
-            bad.push(text.clone());
+            bad.push(text.to_string());
         }
     }
     let new = !bad.is_empty() && bad != app().bad_keys;
@@ -298,21 +291,6 @@ fn menu(hwnd: HWND) {
     }
 }
 
-/// 窓を持つプロセスの実行ファイルの場所。ゲームの中は見ない。
-fn owner(hwnd: HWND) -> Option<String> {
-    unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 1024];
-        let mut n = buf.len() as u32;
-        let r = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n);
-        CloseHandle(p).ok();
-        r.ok()?;
-        Some(String::from_utf16_lossy(&buf[..n as usize]))
-    }
-}
-
 /// 前面にある、録画すべきゲームの窓。録画中の窓そのものは除く。
 ///
 /// 間違えて始めない・移らないように、確かさで待ち時間を変える。画面いっぱいのものと、利用者が加えたものは確か。
@@ -320,33 +298,19 @@ fn owner(hwnd: HWND) -> Option<String> {
 fn candidate(a: &mut App) -> Option<(HWND, String)> {
     let front = unsafe { GetForegroundWindow() };
     let now = a.recorder.as_ref().map(|r| r.window);
-    let found = Some(front).filter(|f| !f.is_invalid() && now != Some(f.0 as isize) && big(*f)).and_then(owner);
+    let found = Some(front).filter(|f| !f.is_invalid() && now != Some(f.0 as isize) && window::big(*f)).and_then(window::owner);
     let Some((path, name)) = found.and_then(|p| games::find(&a.config, &p).map(|n| (p, n))) else {
         a.front = (0, 0);
         return None;
     };
     a.front = (front.0 as isize, if a.front.0 == front.0 as isize { a.front.1 + 1 } else { 0 });
-    let sure = full(front) || a.config.game(&path).is_some();
+    let sure = window::full(front) || a.config.game(&path).is_some();
     let wait = match (sure, now) {
         (true, None) => 0,
         (true, Some(_)) => 3,
         (false, _) => 10,
     };
     (a.front.1 >= wait).then_some((front, name))
-}
-
-/// 画面いっぱいに出ているか。
-fn full(w: HWND) -> bool {
-    let (mut r, mut m) = (Default::default(), MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() });
-    let known = unsafe { GetWindowRect(w, &mut r).is_ok() && GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut m).as_bool() };
-    let s = m.rcMonitor;
-    known && r.left <= s.left && r.top <= s.top && r.right >= s.right && r.bottom >= s.bottom
-}
-
-/// 起動中の小さな窓（スプラッシュ）は録らない。
-fn big(w: HWND) -> bool {
-    let mut size = Default::default();
-    unsafe { GetClientRect(w, &mut size) }.is_ok() && size.right >= 640 && size.bottom >= 360
 }
 
 /// 1秒ごとに、録画するゲームが前面にあるかを見る。
@@ -495,7 +459,7 @@ fn hurry(work: impl FnOnce(Ticks) -> Result<Event> + Send + 'static) {
             }
             Err(e) => {
                 let why = format!("{e:#}");
-                log(&format!("{why}"));
+                log(&why);
                 a.sounds.play(Sound::Failed);
                 let hwnd = HWND(a.window as _);
                 quiet = a.screens.is_empty().then(|| (hwnd, why.clone()));
@@ -539,10 +503,7 @@ fn copy_now(pressed: Ticks) -> Result<()> {
 /// `pressed` から直前の数十秒を保存する。録れていない所があれば、保存した上で失敗として返す。
 fn save(pressed: Ticks) -> Result<Clip> {
     let l = last(pressed)?;
-    let clip = Clip::create(&paths::shelf(&l.c)?, New { media: &l.media, format: &l.format, name: l.name, from: l.from, to: l.to, voice: l.c.audio.voice, marks: &l.marks, origin: None, note: None })?;
-    if let Err(e) = zanzo_pc::after_save(&l.c, &clip.path()) {
-        log(&format!("{e:#}"));
-    }
+    let clip = zanzo_pc::keep(&l.c, New { media: &l.media, format: &l.format, name: l.name, from: l.from, to: l.to, voice: l.c.audio.voice, marks: &l.marks, origin: None, note: None })?;
     if let Some(what) = l.missing {
         bail!(tf!("Saved, but the end is missing its {what}: capture had stopped", "保存しましたが、{what}の取り込みが止まっていて、最後の部分が入っていません"));
     }
@@ -562,10 +523,10 @@ fn last(pressed: Ticks) -> Result<Last> {
     // 正常なのに新しいコマがないなら、絵が止まっているだけ。最後の絵を今まで見せる
     // 不調が出ている間は、動いているように見えても信じない
     let well = state.trouble.is_none();
-    let missing = |good: bool, end: Option<Ticks>| !(good && well) && end.is_none_or(|t| pressed - t > SECOND);
-    let no_video = missing(state.video == Health::Good, m.video.end());
+    let old = |end: Option<Ticks>, slack| end.is_none_or(|t| pressed - t > slack);
+    let no_video = !(state.video == Health::Good && well) && old(m.video.end(), SECOND);
     // 音は、静かでも途切れない。末尾が古ければ、不調の知らせがまだでも止まっている
-    let no_sound = audio && m.audio.as_ref().and_then(|a| a.end()).map_or(!(state.audio == Health::Good && well), |t| pressed - t > SECOND * 3 / 2);
+    let no_sound = audio && old(m.audio.as_ref().and_then(|a| a.end()), SECOND * 3 / 2);
     if !no_video {
         m.hold(pressed);
     }
@@ -631,7 +592,7 @@ fn answer(r: Request, from: &File) -> Option<Event> {
                 a.config = c;
                 a.trouble = None;
                 // 録らないことにしたゲームは、すぐやめる
-                let path = a.recorder.as_ref().and_then(|r| owner(HWND(r.window as _)));
+                let path = a.recorder.as_ref().and_then(|r| window::owner(HWND(r.window as _)));
                 if path.is_some_and(|p| games::find(&a.config, &p).is_none()) {
                     let old = a.recorder.take();
                     job(&mut a, move || drop(old));

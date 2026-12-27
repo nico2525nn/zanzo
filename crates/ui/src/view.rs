@@ -15,7 +15,7 @@ use rune::{
 use std::borrow::Cow;
 use std::rc::Rc;
 use zanzo_core::clip::Clip;
-use zanzo_core::config::{Codec, Config, Language};
+use zanzo_core::config::{Action, Codec, Config, Language};
 use zanzo_core::lang::tr;
 use zanzo_core::protocol::Health;
 use zanzo_core::{Ticks, tf};
@@ -40,6 +40,8 @@ const LINE: Color = rgba(0.0887, 0.0887, 0.0976, 0.6); // 545458
 const LABEL: Color = Color::WHITE;
 const SECOND: Color = rgba(0.831, 0.831, 0.913, 0.6); // EBEBF5
 const THIRD: Color = rgba(0.831, 0.831, 0.913, 0.3);
+/// 選んだ所と、押せる言葉。色はこれだけ。
+const TINT: Color = rgba(0.127, 0.645, 1.0, 1.0); // 64D2FF
 
 const EDGE: f32 = 16.0;
 const TOP: f32 = 52.0;
@@ -47,10 +49,6 @@ const VIDEO: f32 = 540.0;
 const BOTTOM: f32 = 104.0;
 /// パネルの大きさ。画面の高さを 1000 としたときの値。横幅は 16:9 の映像に合わせる。
 pub const PANEL: (f32, f32) = (960.0, TOP + VIDEO + BOTTOM);
-
-fn tint(s: &State) -> Color {
-    rune::hex(&s.config.overlay.accent).unwrap_or(rgba(0.127, 0.645, 1.0, 1.0)) // 64D2FF
-}
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // パネルは画面の高さに合わせた大きさで開く。中身も同じ比率で拡大する
@@ -75,8 +73,8 @@ fn link(key: impl Into<String>, words: impl Into<String>, ink: Color) -> El {
 }
 
 /// 塗ったボタン。画面に1つだけ。
-fn filled(s: &State, key: &'static str, words: String, width: f32) -> El {
-    el().key(key).role("button").label(words.clone()).w(width).h(52.0).center().radius(10.0).continuous_corners().fill(tint(s)).press_scale(0.97).cursor(Cursor::Pointer)
+fn filled(key: &'static str, words: String, width: f32) -> El {
+    el().key(key).role("button").label(words.clone()).w(width).h(52.0).center().radius(10.0).continuous_corners().fill(TINT).press_scale(0.97).cursor(Cursor::Pointer)
         .child(text(words).font(STRONG).color(Color::BLACK))
 }
 
@@ -119,8 +117,8 @@ fn detail(key: impl Into<String>, name: impl Into<String>, now: impl Into<String
 }
 
 /// 入り切り。
-fn switch(s: &State, on: bool) -> El {
-    el().role("switch").size(51.0, 31.0).radius(15.5).fill(if on { tint(s) } else { PRESSED }).cursor(Cursor::Pointer)
+fn switch(on: bool) -> El {
+    el().role("switch").size(51.0, 31.0).radius(15.5).fill(if on { TINT } else { PRESSED }).cursor(Cursor::Pointer)
         .child(el().key("knob").absolute(if on { 22.0 } else { 2.0 }, 2.0).size(27.0, 27.0).radius(13.5).fill(Color::WHITE).a11y_hidden())
 }
 
@@ -157,11 +155,11 @@ fn aside(s: &State) -> Option<El> {
     let go = |n: u64| move |s: &mut State| work::record(s, Some(n));
     let mut links: Vec<El> = Vec::new();
     if let Some(g) = s.guest.as_ref().filter(|g| g.full && r.is_some()) {
-        links.push(link("guest", record_words(g), tint(s)).on_press(work::add_game));
+        links.push(link("guest", record_words(g), TINT).on_press(work::add_game));
     }
     if let Some(r) = r {
-        links.extend(r.sessions.older.map(|n| link("older", tr("Earlier recording", "前の録画"), tint(s)).on_press(go(n))));
-        links.extend(r.sessions.newer.map(|n| link("newer", tr("Later recording", "次の録画"), tint(s)).on_press(go(n))));
+        links.extend(r.sessions.older.map(|n| link("older", tr("Earlier recording", "前の録画"), TINT).on_press(go(n))));
+        links.extend(r.sessions.newer.map(|n| link("newer", tr("Later recording", "次の録画"), TINT).on_press(go(n))));
     }
     let lines = if links.is_empty() { 2 } else { 1 };
     let trouble = trouble.map(|t| text(t.clone()).key("trouble").role("status").font(FOOT).color(SECOND).wrap().max_lines(lines).w(290.0).help(t));
@@ -173,7 +171,7 @@ type Bar = (Option<El>, Option<El>, Option<Vec<El>>);
 
 /// 保存済みのクリップを開いているとき。左で戻り、中央に名前、右に操作。
 fn clip_bar(s: &State, c: &Clip) -> Bar {
-    let ink = tint(s);
+    let ink = TINT;
     if s.doomed {
         let ask = text(tr("Delete this clip?", "このクリップを消しますか？")).font(STRONG).color(LABEL);
         let no = link("no", tr("Cancel", "やめる"), ink).on_press(|s: &mut State| s.doomed = false);
@@ -229,7 +227,7 @@ fn editor(s: &State) -> El {
         let middle = col().w_full().grow(1.0).center();
         return page.child(match &s.guest {
             _ if s.busy.is_some() => middle,
-            Some(g) => middle.child(filled(s, "guest", record_words(g), 280.0).on_press(work::add_game)),
+            Some(g) => middle.child(filled("guest", record_words(g), 280.0).on_press(work::add_game)),
             None if s.playing.is_some() => middle.child(text(tr("Recording starts when you go back to the game", "ゲームに戻ると、録画が始まります")).font(BODY).color(SECOND)),
             None => middle.child(text(tr("Nothing recorded yet", "録画はまだありません")).font(BODY).color(SECOND)),
         });
@@ -243,14 +241,14 @@ fn editor(s: &State) -> El {
     const PLAY: f32 = 52.0;
     const SAVE: f32 = 132.0;
     // 上の段と下の段で、縦の線をそろえる
-    let controls = row().w_full().h(52.0).child(play(r, PLAY)).child(el().w(GAP)).child(strip(s, r)).child(el().w(GAP)).children(r.has_voice().then(|| voice(s, r, PLAY))).children(r.has_voice().then(|| el().w(8.0))).child(copy(s, PLAY)).child(el().w(8.0)).child(save(s, r, SAVE));
+    let controls = row().w_full().h(52.0).child(play(r, PLAY)).child(el().w(GAP)).child(strip(s, r)).child(el().w(GAP)).children(r.has_voice().then(|| voice(r, PLAY))).children(r.has_voice().then(|| el().w(8.0))).child(copy(s, PLAY)).child(el().w(8.0)).child(save(s, r, SAVE));
     let clock = text("").live_text(&s.moving.clock).font(CLOCK).color(SECOND).align(Align::Center).size(PLAY, 14.0);
     let again = matches!(r.origin, Origin::Saved(_)) && r.changed() && s.busy.is_none();
     let again = again.then(|| {
         let words = tr("Save as new", "別に保存");
-        el().key("new").role("button").label(words).w(SAVE).h(16.0).center().cursor(Cursor::Pointer).help("Shift+Enter").on_press(|s: &mut State| work::save(s, true)).child(text(words).font(FOOT).color(tint(s)))
+        el().key("new").role("button").label(words).w(SAVE).h(16.0).center().cursor(Cursor::Pointer).help("Shift+Enter").on_press(|s: &mut State| work::save(s, true)).child(text(words).font(FOOT).color(TINT))
     });
-    let below = row().w_full().h(28.0).items_end().child(clock).child(el().w(GAP)).child(whole(s, r)).child(el().w(GAP + PLAY + 8.0 + if r.has_voice() { PLAY + 8.0 } else { 0.0 })).child(el().w(SAVE).children(again));
+    let below = row().w_full().h(28.0).items_end().child(clock).child(el().w(GAP)).child(whole(r)).child(el().w(GAP + PLAY + 8.0 + if r.has_voice() { PLAY + 8.0 } else { 0.0 })).child(el().w(SAVE).children(again));
     page.child(screen).child(col().key("cut").w_full().h(BOTTOM).px(EDGE).pt(12.0).gap(4.0).child(controls).child(below))
 }
 
@@ -281,8 +279,8 @@ fn copy(s: &State, size: f32) -> El {
 }
 
 /// 自分の声を入れるか。声を録ったときだけ出る。
-fn voice(s: &State, r: &Reel, size: f32) -> El {
-    let ink = if r.voice { tint(s) } else { SECOND };
+fn voice(r: &Reel, size: f32) -> El {
+    let ink = if r.voice { TINT } else { SECOND };
     let mut mic = Shape::new().rounded_rect([21.5, 13.0, 9.0, 16.0], 4.5, ink)
         .line([17.0, 25.0], [17.6, 28.0], 2.0, LineCap::Round, ink).line([17.6, 28.0], [19.6, 31.0], 2.0, LineCap::Round, ink).line([19.6, 31.0], [22.6, 33.0], 2.0, LineCap::Round, ink)
         .line([22.6, 33.0], [26.0, 33.6], 2.0, LineCap::Round, ink).line([26.0, 33.6], [29.4, 33.0], 2.0, LineCap::Round, ink).line([29.4, 33.0], [32.4, 31.0], 2.0, LineCap::Round, ink)
@@ -310,7 +308,7 @@ fn save(s: &State, r: &Reel, width: f32) -> El {
         tf!("Save {long}", "{long} を保存")
     };
     if s.busy.is_none() && r.changed() {
-        filled(s, "save", words, width).help("Enter").on_press(|s: &mut State| work::save(s, false))
+        filled("save", words, width).help("Enter").on_press(|s: &mut State| work::save(s, false))
     } else {
         el().key("save").role("button").label(words.clone()).disabled(true).w(width).h(52.0).center().radius(10.0).continuous_corners().fill(CELL).child(text(words).font(STRONG).color(SECOND))
     }
@@ -323,7 +321,7 @@ const KNOB: f32 = 14.0;
 const RAIL: f32 = 3.0;
 
 fn strip(s: &State, r: &Reel) -> El {
-    let ink = tint(s);
+    let ink = TINT;
     let (a, b) = (r.place(r.from), r.place(r.to));
     let mut film = el().key("film").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).clip_rounded(0.0).a11y_hidden();
     let step = r.step();
@@ -439,12 +437,12 @@ fn drag_strip(s: &mut State, d: &mut Drag, tx: &mut Tx) {
 }
 
 /// 録画全体の中で、残す範囲がどこにあるか。押した所へ範囲が動く。
-fn whole(st: &State, r: &Reel) -> El {
+fn whole(r: &Reel) -> El {
     let (s, e) = r.span();
     let len = (e - s).max(1) as f64;
     let at = move |t: Ticks| ((t - s) as f64 / len) as f32;
     const H: f32 = 4.0;
-    let cut = el().key("cut").absolute_frac(at(r.from), 0.0).w_frac((at(r.to) - at(r.from)).max(0.006)).h_full().radius(H / 2.0).fill(tint(st)).a11y_hidden();
+    let cut = el().key("cut").absolute_frac(at(r.from), 0.0).w_frac((at(r.to) - at(r.from)).max(0.006)).h_full().radius(H / 2.0).fill(TINT).a11y_hidden();
     // 帯に全部が出ているなら、同じことを2度は見せない
     let zoomed = r.view != (s, e);
     // 帯に見えているのは、全体のうちのここ
@@ -563,7 +561,7 @@ fn importer(s: &State) -> Option<El> {
     let line = if s.import.running {
         cell("importing", tr("Importing from Steam", "Steam から取り込んでいます")).child(text(format!("{done} / {found}")).font(BODY).color(SECOND))
     } else if found > 0 {
-        cell("import", tf!("{found} clips from Steam, {size}", "Steam のクリップ {found}本、{size}")).child(link("go", tr("Import", "取り込む"), tint(s)).on_press(work::import))
+        cell("import", tf!("{found} clips from Steam, {size}", "Steam のクリップ {found}本、{size}")).child(link("go", tr("Import", "取り込む"), TINT).on_press(work::import))
     } else {
         return None;
     };
@@ -593,7 +591,7 @@ fn tile(s: &State, c: &Clip) -> El {
 // ───────── 設定 ─────────
 
 fn settings(s: &State) -> El {
-    let c = &s.draft.config;
+    let c = &s.draft;
     let pick = |key: &'static str, name: &'static str, items: &'static [(u32, &'static str)], now: u32, set: fn(&mut Config, u32)| {
         let all: Vec<_> = items.iter().map(|&(v, n)| (n, v == now)).collect();
         // 設定ファイルで独自の値にしてあれば、その値を見せる
@@ -603,38 +601,38 @@ fn settings(s: &State) -> El {
         cell(key, name).child(segmented("pick", (320.0, 30.0), &all, |i, b| {
             let v = items[i].0;
             b.on_press(move |s: &mut State| {
-                set(&mut s.draft.config, v);
+                set(&mut s.draft, v);
                 work::apply(s);
             })
         }))
     };
     let flip = |key: &'static str, name: &'static str, on: bool, set: fn(&mut Config, bool)| {
-        cell(key, name).child(switch(s, on).label(name).on_press(move |s: &mut State| {
-            set(&mut s.draft.config, !on);
+        cell(key, name).child(switch(on).label(name).on_press(move |s: &mut State| {
+            set(&mut s.draft, !on);
             work::apply(s);
         }))
     };
-    let key = |i: usize, name: &'static str, now: &str| {
-        let now = zanzo_pc::key_label(now);
-        let (words, ink) = match s.capturing == Some(i) {
-            true => (tr("Press a key…", "キーを押してください…"), tint(s)),
+    let key = |action: Action, name: &'static str| {
+        let now = zanzo_pc::key_label(c.keys.get(action));
+        let (words, ink) = match s.capturing == Some(action) {
+            true => (tr("Press a key…", "キーを押してください…"), TINT),
             false if now.is_empty() => (tr("Off", "なし"), SECOND),
             false => (&*now, SECOND),
         };
-        detail(format!("key{i}"), name, words, ink).on_press(move |s: &mut State| work::begin_capture(s, i))
+        detail(format!("{action:?}"), name, words, ink).on_press(move |s: &mut State| work::begin_capture(s, action))
     };
     let l = usize::from(zanzo_core::lang::japanese());
     let mut games = vec![flip("auto", tr("Record games automatically", "ゲームを自動で録る"), c.auto_games, |c, on| c.auto_games = on)];
     if let Some(g) = s.playing.as_ref().filter(|_| c.auto_games) {
-        games.push(cell("playing", g.name.clone()).child(link("refuse", tr("Don’t record", "録らない"), tint(s)).on_press(work::refuse_game)));
+        games.push(cell("playing", g.name.clone()).child(link("refuse", tr("Don’t record", "録らない"), TINT).on_press(work::refuse_game)));
     }
     if let Some(g) = &s.guest {
-        games.push(cell("guest", g.name.clone()).child(link("add", tr("Record", "録画する"), tint(s)).on_press(work::add_game)));
+        games.push(cell("guest", g.name.clone()).child(link("add", tr("Record", "録画する"), TINT).on_press(work::add_game)));
     }
     games.extend(c.games.iter().enumerate().map(|(i, g)| {
         let words = if g.record { tr("Remove", "外す") } else { tr("Record again", "また録る") };
-        cell(format!("game{i}"), g.name.clone()).child(link("drop", words, tint(s)).on_press(move |s: &mut State| {
-            s.draft.config.games.remove(i);
+        cell(format!("game{i}"), g.name.clone()).child(link("drop", words, TINT).on_press(move |s: &mut State| {
+            s.draft.games.remove(i);
             work::apply(s);
         }))
     }));
@@ -650,10 +648,10 @@ fn settings(s: &State) -> El {
         ]),
         (tr("Games", "録画するゲーム"), Some(tr("Finds Steam, Epic and Riot games. To add another, open this page from inside the game.", "Steam・Epic・Riot のゲームを見つけます。他は、そのゲームの中でこの画面を開くと、ここから加えられます。")), games),
         (tr("Keys", "キー"), None, vec![
-            key(0, tr("Save a clip in a game", "ゲーム中にクリップを保存"), &c.keys.save_last),
+            key(Action::Save, tr("Save a clip in a game", "ゲーム中にクリップを保存")),
             // 欲しい人だけのもの。しおりのキーは、設定ファイルでだけ決められる
-            key(1, tr("Copy a clip in a game", "ゲーム中にクリップをコピー"), &c.keys.copy_last),
-            key(2, tr("Open Zanzo", "Zanzo を開く"), &c.keys.overlay),
+            key(Action::Copy, tr("Copy a clip in a game", "ゲーム中にクリップをコピー")),
+            key(Action::Open, tr("Open Zanzo", "Zanzo を開く")),
         ]),
         (tr("Clips", "クリップ"), Some(tr("Discord takes 20 MB, or 50 MB with Nitro Basic. Longer copies are made smaller to fit.", "Discord は無料で 20 MB、Nitro Basic で 50 MB まで。超える長さは、収まるように小さくしてコピーします。")), vec![
             pick("length", tr("Clip length", "保存キーで残す長さ"), SECONDS[l], c.last_seconds, |c, v| c.last_seconds = v),

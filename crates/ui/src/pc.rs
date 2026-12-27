@@ -19,17 +19,18 @@ mod win {
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND};
     use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::Graphics::Gdi::HMONITOR;
     use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
-    use windows::Win32::System::Threading::*;
+    use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows::Win32::UI::Shell::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
-    use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+    use windows::core::{HSTRING, PCWSTR, w};
     use zanzo_core::lang::tr;
     use zanzo_core::protocol::{Event, Request};
     use zanzo_pc::link::{Line, ask};
+    use zanzo_pc::{games, window};
 
     pub enum Order {
         Toggle(isize),
@@ -186,9 +187,7 @@ mod win {
     }
 
     fn ours(h: HWND) -> bool {
-        let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-        pid == std::process::id()
+        window::process(h) == std::process::id()
     }
 
     fn show(screen: &AppHandle<State>, game: HWND) -> bool {
@@ -198,10 +197,10 @@ mod win {
         let held = |k: i32| unsafe { GetAsyncKeyState(k) } < 0;
         until(Duration::from_millis(150), || ![0x10, 0x11, 0x12, 0x5b, 0x5c].into_iter().any(held));
         let waited = began.elapsed();
-        let monitor = unsafe { MonitorFromWindow(game, MONITOR_DEFAULTTONEAREST) };
+        let monitor = window::monitor(game);
         screen.place(DisplayTarget::Native(NativeDisplayId::Windows(monitor.0 as isize)), panel(monitor));
-        let full = covers(game, monitor);
-        let guest = owner(game).filter(|_| large(game)).map(|path| Guest { name: zanzo_pc::games::call(&path, &title(game)), path, full });
+        let full = window::full(game);
+        let guest = window::owner(game).filter(|_| window::big(game)).map(|path| Guest { name: games::call(&path, &window::title(game)), path, full });
         screen.update(move |s, _| {
             s.release();
             s.shown = true;
@@ -211,7 +210,7 @@ mod win {
             work::forget_accepted();
             s.configure(zanzo_pc::paths::config());
             let guest = guest.filter(|g| !SHELL.iter().any(|x| g.path.to_ascii_lowercase().ends_with(x)));
-            let found = guest.as_ref().and_then(|g| zanzo_pc::games::find(&s.config, &g.path));
+            let found = guest.as_ref().and_then(|g| games::find(&s.config, &g.path));
             (s.guest, s.playing) = match (guest, found) {
                 (Some(g), Some(name)) => (None, s.config.game(&g.path).is_none().then_some(Guest { name, ..g })),
                 (g, _) => (g, None),
@@ -254,55 +253,15 @@ mod win {
 
     /// パネルを置く場所。その画面の中央。
     fn panel(monitor: HMONITOR) -> OverlayPlacement {
-        let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let r = window::bounds(monitor).unwrap_or_default();
         let (mut dpi, mut same) = (96, 96);
-        unsafe {
-            let _ = GetMonitorInfoW(monitor, &mut m);
-            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut same).ok();
-        }
+        unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut same) }.ok();
         let scale = dpi.max(96) as f32 / 96.0;
-        let (w, h) = ((m.rcMonitor.right - m.rcMonitor.left) as f32 / scale, (m.rcMonitor.bottom - m.rcMonitor.top) as f32 / scale);
+        let (w, h) = ((r.right - r.left) as f32 / scale, (r.bottom - r.top) as f32 / scale);
         // 横に狭い画面でも、はみ出さない
         let unit = (h / 1000.0).min(w * 0.96 / PANEL.0);
         let (width, height) = ((PANEL.0 * unit).round(), (PANEL.1 * unit).round());
         OverlayPlacement::Rect { x: ((w - width) / 2.0).round(), y: ((h - height) / 2.0).round(), width, height }
-    }
-
-    /// 録画側が録れる大きさか。
-    fn large(hwnd: HWND) -> bool {
-        let mut r = Default::default();
-        unsafe { GetClientRect(hwnd, &mut r) }.is_ok() && r.right >= 640 && r.bottom >= 360
-    }
-
-    /// 画面いっぱいに出ているか。ゲームでない窓に「録画する」と出さないため。
-    fn covers(hwnd: HWND, monitor: HMONITOR) -> bool {
-        let (mut w, mut m) = (Default::default(), MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() });
-        let known = unsafe { GetWindowRect(hwnd, &mut w).is_ok() && GetMonitorInfoW(monitor, &mut m).as_bool() };
-        known
-            && w.left <= m.rcMonitor.left
-            && w.top <= m.rcMonitor.top
-            && w.right >= m.rcMonitor.right
-            && w.bottom >= m.rcMonitor.bottom
-    }
-
-    fn title(hwnd: HWND) -> String {
-        let mut buf = [0u16; 128];
-        let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
-        String::from_utf16_lossy(&buf[..n.max(0) as usize])
-    }
-
-    fn owner(hwnd: HWND) -> Option<String> {
-        unsafe {
-            let mut pid = 0;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-            let mut buf = [0u16; 1024];
-            let mut n = buf.len() as u32;
-            let r = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n);
-            CloseHandle(p).ok();
-            r.ok()?;
-            Some(String::from_utf16_lossy(&buf[..n as usize]))
-        }
     }
 
     /// フォルダーを選ぶ、Windows 標準の窓を出す。

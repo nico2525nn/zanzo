@@ -2,7 +2,6 @@
 # ビルドして実機で検査し、結果を target/pc に持ってくる。
 #   pc.sh [run.ps1 の引数...]     録画の検査
 #   SCRIPT=ui pc.sh [-Long]       画面の検査
-#   SCRIPT=apex pc.sh             動いている Apex での検査
 #   SCRIPT=fault pc.sh -Fault encoder@8+3   わざと壊す検査
 #   SCRIPT=setup pc.sh            インストーラーの検査（先に pack.sh）
 set -e
@@ -11,7 +10,7 @@ H=${ZANZO_PC:?検査に使う Windows の ssh 先}; D=zanzo-dev; Q='-q -o BatchM
 P=${SCRIPT:-run}.ps1
 B=target/x86_64-pc-windows-gnu/release
 # 故障の検査だけは、わざと壊せる版を使う
-case "$SCRIPT" in fault|ab|mic|jitter) [ -n "$SKIP_BUILD" ] || cargo build -q --release -p zanzo-engine --features faults --target x86_64-pc-windows-gnu --target-dir target/faults; B=target/faults/x86_64-pc-windows-gnu/release; SKIP_BUILD=1;; esac
+case "$SCRIPT" in fault|mic|jitter) [ -n "$SKIP_BUILD" ] || cargo build -q --release -p zanzo-engine --features faults --target x86_64-pc-windows-gnu --target-dir target/faults; B=target/faults/x86_64-pc-windows-gnu/release; SKIP_BUILD=1;; esac
 UI=target/screen/x86_64-pc-windows-gnu/screen/zanzo-ui.exe
 [ -n "$SKIP_BUILD" ] || { cargo build -q --release -p zanzo-engine --target x86_64-pc-windows-gnu && cargo build -q --release -p zanzo-core --example fill --target x86_64-pc-windows-gnu & cargo build -q --profile screen -p zanzo-ui --target x86_64-pc-windows-gnu --target-dir target/screen; wait; }
 ssh $Q $H "del /q zanzo-dev\\out\\done & mkdir zanzo-dev & schtasks /delete /f /tn ZanzoDev" >/dev/null 2>&1 || true

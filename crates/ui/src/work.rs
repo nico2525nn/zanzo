@@ -1,13 +1,13 @@
 //! 画面を止めずに行う仕事。別スレッドで行い、結果を画面のスレッドで受け取る。
 
 use crate::{pc, stills};
-use crate::state::{Busy, Draft, Origin, Page, Reel, Saved, Sessions, State, Tone};
+use crate::state::{Busy, Origin, Page, Reel, Saved, Sessions, State, Tone};
 use rune::{Key, KeyEvent, Tx};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use zanzo_core::clip::{self, Clip, New};
-use zanzo_core::config::Config;
+use zanzo_core::config::{Action, Config};
 use zanzo_core::protocol::{Event, Request};
 use zanzo_core::lang::tr;
 use zanzo_core::{SECOND, Ticks, ring, tf};
@@ -168,11 +168,7 @@ pub fn save(s: &mut State, as_new: bool) {
                 let m = media.slice(from - margin, to + margin)?;
                 let name = zanzo_pc::stamp(format.epoch_ms + to / 10_000);
                 let new = New { media: &m, format: &format, name, from, to, voice, marks: &marks, origin: None, note: None };
-                let clip = Clip::create(&paths::shelf(&c)?, new)?;
-                if let Err(e) = zanzo_pc::after_save(&c, &clip.path()) {
-                    zanzo_pc::log("ui", &format!("{e:#}"));
-                }
-                Ok(clip)
+                zanzo_pc::keep(&c, new)
             }
         }
     };
@@ -271,7 +267,7 @@ pub fn toggle_voice(s: &mut State) {
     match r.origin {
         // 次からも同じにする。ゲーム中のキーでの保存とコピーも、これに従う
         Origin::Live => {
-            s.draft.config.audio.voice = voice;
+            s.draft.audio.voice = voice;
             apply(s);
         }
         // 抜いたつもりで元のファイルを送ってしまわないよう、すぐ書き換える。画質は変わらない
@@ -425,11 +421,11 @@ fn store(c: &Config, old: &Config) -> anyhow::Result<()> {
         return Ok(());
     }
     let Event::Reloaded { bad_keys } = link::ask(&Request::Reload)? else { return Ok(()) };
-    let keys = |c: &Config| [c.keys.save_last.clone(), c.keys.copy_last.clone(), c.keys.overlay.clone(), c.keys.mark.clone()];
-    if let Some(k) = keys(c).into_iter().zip(keys(old)).find(|(a, b)| a != b && bad_keys.contains(a)).map(|x| x.0) {
+    let changed = Action::ALL.into_iter().filter(|a| c.keys.get(*a) != old.keys.get(*a)).map(|a| c.keys.get(a));
+    if let Some(k) = changed.into_iter().find(|k| bad_keys.iter().any(|b| b == k)) {
         old.save(&file)?;
         link::ask(&Request::Reload).ok();
-        let k = zanzo_pc::key_label(&k);
+        let k = zanzo_pc::key_label(k);
         anyhow::bail!(tf!("{k} is used by another app", "{k} は他のアプリが使っています"));
     }
     Ok(())
@@ -438,10 +434,10 @@ fn store(c: &Config, old: &Config) -> anyhow::Result<()> {
 /// 設定を変えたら、すぐ反映する。
 pub fn apply(s: &mut State) {
     if !s.usable() {
-        s.draft = Draft::new(&s.config);
+        s.draft = s.config.clone();
         return;
     }
-    settle(s, s.draft.config.clone());
+    settle(s, s.draft.clone());
 }
 
 /// キーを手放してもらっている間か。
@@ -454,15 +450,12 @@ pub fn rehook() {
     }
 }
 
-pub fn begin_capture(s: &mut State, i: usize) {
-    s.capturing = Some(i);
+pub fn begin_capture(s: &mut State, a: Action) {
+    s.capturing = Some(a);
     RELEASED.store(true, Relaxed);
     // 今使っているキーは録画側が先に受け取ってしまうので、手放してもらう
     spawn(s, || link::ask(&Request::ReleaseKeys), |_, _, _| {});
 }
-
-/// 設定の並びでの、画面を開くキーの番号。
-const OPEN: usize = 2;
 
 /// ショートカットに使える文字。設定に書く形にそろえる。
 fn symbol(c: char) -> Option<char> {
@@ -504,14 +497,14 @@ pub fn game_key(s: &mut State, e: &KeyEvent) -> bool {
 
 /// 押されたキーを、ショートカットにする。
 pub fn capture(s: &mut State, e: &KeyEvent) {
-    let Some(i) = s.capturing else { return };
+    let Some(action) = s.capturing else { return };
     let words = match &e.key {
         Key::Escape => {
             s.capturing = None;
             return rehook();
         }
         // 画面を開くキーだけは、なしにできない
-        Key::Backspace if i != OPEN => String::new(),
+        Key::Backspace if action != Action::Open => String::new(),
         _ => {
             let Some(words) = written(e) else { return };
             // 文字だけのキーを取ると、ゲームでもチャットでも使えなくなる
@@ -522,8 +515,7 @@ pub fn capture(s: &mut State, e: &KeyEvent) {
             words
         }
     };
-    let k = &mut s.draft.config.keys;
-    *[&mut k.save_last, &mut k.copy_last, &mut k.overlay, &mut k.mark][i] = words;
+    s.draft.keys.set(action, words);
     s.capturing = None;
     RELEASED.store(false, Relaxed);
     apply(s);
@@ -531,14 +523,14 @@ pub fn capture(s: &mut State, e: &KeyEvent) {
 
 pub fn add_game(s: &mut State) {
     let Some(g) = s.guest.take() else { return };
-    games::accept(&mut s.draft.config, &g.path, &g.name);
+    games::accept(&mut s.draft, &g.path, &g.name);
     s.playing = Some(g);
     apply(s);
 }
 /// 自動で見つかったゲームを、録らないことにする。
 pub fn refuse_game(s: &mut State) {
     let Some(g) = s.playing.take() else { return };
-    games::refuse(&mut s.draft.config, &g.path, &g.name);
+    games::refuse(&mut s.draft, &g.path, &g.name);
     s.guest = Some(g);
     apply(s);
 }
@@ -571,7 +563,7 @@ fn settle(s: &mut State, c: Config) {
         let Err((e, old)) = r else { return };
         s.say(format!("{e:#}"), Tone::Bad);
         if LATEST.load(Relaxed) == n {
-            s.draft = Draft::new(&old);
+            s.draft = old.clone();
             paths::use_language(old.language);
             s.config = old;
         }
@@ -583,7 +575,7 @@ pub fn pick_folder(s: &mut State) {
     let now = s.config.clips.clone();
     spawn(s, move || pc::pick_folder(&now), |s, r, _| match r {
         Ok(Some(p)) => {
-            s.draft.config.clips = p;
+            s.draft.clips = p;
             apply(s);
         }
         Ok(None) => {}

@@ -103,9 +103,40 @@ pub struct Audio {
 pub struct Overlay {
     /// 閉じてから画面のプロセスを終えるまで（秒）。0 なら閉じたらすぐ終える。
     pub idle_seconds: u32,
-    pub accent: String,
     /// 保存音の大きさ（0〜100）。
     pub volume: u32,
+}
+
+/// キーに割り当てる仕事。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Save,
+    Copy,
+    Open,
+    Mark,
+}
+
+impl Action {
+    pub const ALL: [Self; 4] = [Self::Save, Self::Copy, Self::Open, Self::Mark];
+}
+
+impl Keys {
+    pub fn get(&self, a: Action) -> &str {
+        match a {
+            Action::Save => &self.save_last,
+            Action::Copy => &self.copy_last,
+            Action::Open => &self.overlay,
+            Action::Mark => &self.mark,
+        }
+    }
+    pub fn set(&mut self, a: Action, key: String) {
+        *match a {
+            Action::Save => &mut self.save_last,
+            Action::Copy => &mut self.copy_last,
+            Action::Open => &mut self.overlay,
+            Action::Mark => &mut self.mark,
+        } = key;
+    }
 }
 
 impl Default for Config {
@@ -147,7 +178,7 @@ impl Default for Audio {
 }
 impl Default for Overlay {
     fn default() -> Self {
-        Self { idle_seconds: 10, accent: "#64D2FF".into(), volume: 35 }
+        Self { idle_seconds: 10, volume: 35 }
     }
 }
 
@@ -215,6 +246,8 @@ pub struct Hotkey {
     /// Windows の仮想キーコード。
     pub key: u32,
 }
+/// 英語配列の「=」。日本語配列では同じ場所の「^」に読み替える。
+pub const EQUALS: u32 = 0xbb;
 
 pub fn parse_hotkey(s: &str) -> Result<Hotkey> {
     let mut h = Hotkey { ctrl: false, alt: false, shift: false, win: false, key: 0 };
@@ -244,7 +277,7 @@ pub fn parse_hotkey(s: &str) -> Result<Hotkey> {
         "PAGEDOWN" => 0x22,
         "PAUSE" => 0x13,
         "PRINTSCREEN" => 0x2c,
-        "=" | "+" | "EQUAL" => 0xbb,
+        "=" | "+" | "EQUAL" => EQUALS,
         "-" => 0xbd,
         "," => 0xbc,
         "." => 0xbe,

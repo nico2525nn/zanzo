@@ -10,21 +10,20 @@ use crate::lang::tr;
 use crate::media::{Media, ReadAt, Sample, Source, Track};
 use crate::{SECOND, Ticks};
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-const MAGIC: &[u8; 8] = b"ZNZSEG03";
+const MAGIC: &[u8; 8] = b"ZNZSEG04";
 const ROW: usize = 24;
 const TAIL: usize = 24;
-/// 先頭の印と、区間全体の長さと、情報の長さ。
-const HEAD: usize = 20;
+/// 先頭の印と、区間全体の長さ。
+const HEAD: usize = 16;
 
 /// 録画1回分に共通する情報。各区間に入れるので、どの区間からでも読める。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Format {
     pub video_entry: Vec<u8>,
     pub audio_entry: Vec<u8>,
@@ -34,6 +33,34 @@ pub struct Format {
     /// 時刻 0 にあたる実時間（1970年からのミリ秒）。
     pub epoch_ms: i64,
     pub game: String,
+}
+
+impl Format {
+    /// 数はそのまま、長さの決まらないものは長さを先に付けて並べる。
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend(self.epoch_ms.to_le_bytes());
+        [self.audio_rate, self.width, self.height].iter().for_each(|n| out.extend(n.to_le_bytes()));
+        for b in [&self.video_entry, &self.audio_entry, self.game.as_bytes()] {
+            out.extend((b.len() as u32).to_le_bytes());
+            out.extend(b);
+        }
+    }
+    fn read(mut b: &[u8]) -> Option<Self> {
+        let mut take = |n: usize| {
+            let (head, rest) = b.split_at_checked(n)?;
+            b = rest;
+            Some(head)
+        };
+        let epoch_ms = i64::from_le_bytes(take(8)?.try_into().ok()?);
+        let mut number = || Some(u32::from_le_bytes(take(4)?.try_into().ok()?));
+        let (audio_rate, width, height) = (number()?, number()?, number()?);
+        let mut block = || {
+            let n = u32::from_le_bytes(take(4)?.try_into().ok()?);
+            take(n as usize)
+        };
+        let (video_entry, audio_entry) = (block()?.into(), block()?.into());
+        Some(Self { video_entry, audio_entry, audio_rate, width, height, epoch_ms, game: String::from_utf8(block()?.into()).ok()? })
+    }
 }
 
 /// 中身の種類。
@@ -75,10 +102,9 @@ impl Segment {
     pub fn new(format: &Format, mut reuse: Vec<u8>) -> Self {
         reuse.clear();
         reuse.extend_from_slice(MAGIC);
+        // 区間全体の長さは、閉じるときに書く
         reuse.extend_from_slice(&[0; 8]);
-        let json = serde_json::to_vec(format).expect("plain data");
-        reuse.extend_from_slice(&(json.len() as u32).to_le_bytes());
-        reuse.extend_from_slice(&json);
+        format.write(&mut reuse);
         Self { head: reuse.len(), data: reuse, rows: Vec::with_capacity(256) }
     }
     pub fn push_sample(&mut self, kind: Kind, s: &Sample, bytes: &[u8]) {
@@ -149,9 +175,9 @@ fn read(file: &dyn ReadAt, at: u64, size: u64) -> Result<(Format, u64, Vec<Row>)
     let count = u32::from_le_bytes(tail[4..8].try_into()?) as usize;
     let table = u64::from_le_bytes(tail[8..16].try_into()?);
     ensure!(head >= HEAD as u64 && head <= table && table + (count * ROW + TAIL) as u64 == size, "segment index is damaged");
-    let mut json = vec![0; head as usize - HEAD];
-    file.read_exact_at(at + HEAD as u64, &mut json)?;
-    let format = serde_json::from_slice(&json).context("segment header is damaged")?;
+    let mut info = vec![0; head as usize - HEAD];
+    file.read_exact_at(at + HEAD as u64, &mut info)?;
+    let format = Format::read(&info).context("segment header is damaged")?;
     let mut raw = vec![0; count * ROW];
     file.read_exact_at(at + table, &mut raw)?;
     let rows: Vec<Row> = raw
@@ -532,4 +558,18 @@ pub(crate) fn raw(file: &Source) -> Result<Vec<(Kind, Sample)>> {
         (r.kind, s)
     };
     Ok(rows.into_iter().map(&mut place).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_header_reads_back_and_a_cut_one_is_refused() {
+        let f = Format { video_entry: vec![0, 255, 7], audio_entry: Vec::new(), audio_rate: 48_000, width: 1920, height: 1080, epoch_ms: -5, game: "ゲーム".into() };
+        let mut b = Vec::new();
+        f.write(&mut b);
+        assert_eq!(Format::read(&b), Some(f));
+        assert!((0..b.len()).all(|n| Format::read(&b[..n]).is_none()));
+    }
 }

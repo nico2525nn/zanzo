@@ -18,7 +18,11 @@ mod clock;
 #[cfg(windows)]
 mod encode;
 #[cfg(windows)]
+mod film;
+#[cfg(windows)]
 mod gpu;
+#[cfg(windows)]
+mod listen;
 #[cfg(windows)]
 mod pipe;
 #[cfg(windows)]
@@ -50,17 +54,10 @@ pub fn tracing() -> bool {
     *ON.get_or_init(|| std::env::var_os("ZANZO_TRACE").is_some())
 }
 
-/// 検査用。効くかどうかを比べている作り方を使うか（`ZANZO_TRY=a,b`）。配る版では常に偽。
+/// 検査用。マイクの音を、毎秒の頭に鳴る合図に差し替えるか。部屋の音を残さないため。配る版では常に偽。
 #[cfg(windows)]
-pub fn trying(name: &str) -> bool {
-    cfg!(feature = "faults") && std::env::var("ZANZO_TRY").is_ok_and(|v| v.split(',').any(|x| x == name))
-}
-
-/// 検査用。`ZANZO_TRY=name=5` の数。
-#[cfg(windows)]
-pub fn trying_value(name: &str) -> Option<i64> {
-    let v = cfg!(feature = "faults").then(|| std::env::var("ZANZO_TRY").ok())??;
-    v.split(',').find_map(|x| x.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+pub fn beeping_mic() -> bool {
+    cfg!(feature = "faults") && std::env::var_os("ZANZO_MIC_BEEP").is_some()
 }
 
 /// 検査用。今、わざと壊す時間か。配る版では常に偽。

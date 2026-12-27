@@ -53,11 +53,13 @@ pub struct Status {
     pub width: u32,
     pub height: u32,
     pub encoder: String,
-    /// 録画を始めてからの、取り込んだコマ・変化がなく飛ばした枠・間に合わず捨てたコマ。
-    /// ゲームから届いたコマ。
+    /// 録画を始めてから、ゲームから届いたコマ。
     pub seen: u64,
+    /// そのうち録ったコマ。
     pub frames: u64,
+    /// 間に合わず捨てたコマ。
     pub dropped: u64,
+    /// 録画を始めてからの秒数。
     pub seconds: f64,
     pub buffered_seconds: f64,
     pub buffer_bytes: u64,

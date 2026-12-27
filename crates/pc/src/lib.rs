@@ -7,11 +7,12 @@ pub mod games;
 pub mod link;
 pub mod paths;
 pub mod share;
+#[cfg(windows)]
+pub mod window;
 
-use zanzo_core::lang::tr;
-use anyhow::{Context, Result};
-use std::path::Path;
-use zanzo_core::config::Config;
+use anyhow::Result;
+use zanzo_core::clip::{Clip, New};
+use zanzo_core::config::{Config, EQUALS};
 use zanzo_core::steam::{self, Drift, Tally};
 
 /// `2026-12-27 15-03-25`（この PC の時刻）。保存するときの名前に使う。
@@ -24,11 +25,11 @@ pub fn stamp(epoch_ms: i64) -> String {
 pub fn equals_key() -> u32 {
     #[cfg(windows)]
     return match unsafe { windows::Win32::UI::Input::KeyboardAndMouse::MapVirtualKeyW(0x0d, windows::Win32::UI::Input::KeyboardAndMouse::MAPVK_VSC_TO_VK) } {
-        0 => 0xbb,
+        0 => EQUALS,
         k => k,
     };
     #[cfg(not(windows))]
-    0xbb
+    EQUALS
 }
 /// 設定に書いてあるキーを、このキーボードに刻まれている文字で表す。
 pub fn key_label(k: &str) -> String {
@@ -38,20 +39,23 @@ pub fn key_label(k: &str) -> String {
     }
 }
 
-/// 設定された「保存した後に実行するもの」を起こす。
-pub fn after_save(c: &Config, file: &Path) -> Result<()> {
-    let Some((program, args)) = c.after_save.split_first() else { return Ok(()) };
-    let file = file.display().to_string();
-    let args = args.iter().map(|a| a.replace("{file}", &file));
-    std::process::Command::new(program).args(args).spawn().context(tr("Could not run the after-save command", "保存後のコマンドを実行できません"))?;
-    Ok(())
+/// クリップを作り、設定された「保存した後に実行するもの」を起こす。それが失敗しても、保存はできている。
+pub fn keep(c: &Config, new: New) -> Result<Clip> {
+    let clip = Clip::create(&paths::shelf(c)?, new)?;
+    if let Some((program, args)) = c.after_save.split_first() {
+        let file = clip.path().display().to_string();
+        let args = args.iter().map(|a| a.replace("{file}", &file));
+        if let Err(e) = std::process::Command::new(program).args(args).spawn() {
+            log("zanzo", &format!("after_save: {program}: {e}"));
+        }
+    }
+    Ok(clip)
 }
 
 /// Steam のクリップを調べる（`go` なら取り込む）。`step` が `false` を返したら途中でやめる。
 pub fn steam(c: &Config, go: bool, only: Option<&str>, step: impl FnMut(&Tally) -> bool) -> Result<Tally> {
     let place = paths::steam()?;
-    let history = std::env::var_os("LOCALAPPDATA").map(|p| Path::new(&p).join("steam-rec-guard/audio-adjust.tsv"));
-    let drift = Drift::read(&place, history.as_deref(), paths::utc_offset(0));
+    let drift = Drift::read(&place, paths::utc_offset(0));
     steam::run(&place, &paths::shelf(c)?, &drift, go, only, step)
 }
 

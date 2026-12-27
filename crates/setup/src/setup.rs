@@ -169,9 +169,12 @@ fn uninstall(quiet: bool) -> Result<()> {
     }
     CURRENT_USER.create(RUN).and_then(|k| k.remove_value("Zanzo")).ok();
     fs::remove_file(shortcut()?).ok();
-    for f in ["zanzo.log", "zanzo.old.log", "ui.log", "ui.old.log", "buffers.txt", "clips.lock"] {
+    for f in ["zanzo.log", "zanzo.old.log", "ui.log", "ui.old.log", "buffers.txt", "ranges.txt", "clips.lock"] {
         fs::remove_file(home.join(f)).ok();
     }
+    // コピーのために作った動画。元のクリップではない
+    fs::remove_dir_all(home.join("copied")).ok();
+    // clips.db は、保存したクリップと同じく残す。入れ直せば、また一覧に並ぶ
     if settings {
         fs::remove_file(home.join("config.toml")).ok();
     }

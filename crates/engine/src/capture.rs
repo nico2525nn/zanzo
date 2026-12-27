@@ -67,7 +67,7 @@ impl Capture {
         session.SetIsCursorCaptureEnabled(false).ok();
         // 既定の約16.7ms や 8ms では、60Hz の画面で1割前後のコマが抜けた（実測）。
         // 1ms なら画面の更新ごとに届く。多すぎる分は受け取った側で捨てる
-        session.SetMinUpdateInterval(TimeSpan { Duration: crate::trying_value("mui").unwrap_or(10_000) }).ok();
+        session.SetMinUpdateInterval(TimeSpan { Duration: 10_000 }).ok();
         session.StartCapture()?;
         Ok(Self { device, pool, session, signal, size, buffers: MANY })
     }

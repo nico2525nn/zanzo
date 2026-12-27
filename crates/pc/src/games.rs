@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use zanzo_core::config::{Config, Game};
+use zanzo_core::steam::{plain_name, value};
 
 /// 録るなら、その名前。利用者の選択が、自動の判別より先。
 pub fn find(c: &Config, path: &str) -> Option<String> {
@@ -103,7 +104,7 @@ fn steam(path: &str) -> Option<String> {
             && value(&text, "installdir").is_some_and(|d| d.to_lowercase() == dir.to_lowercase())
         {
             let id = value(&text, "appid").and_then(|v| v.parse().ok()).unwrap_or(0);
-            return (!steam_tool(id)).then(|| clean(value(&text, "name").unwrap_or(dir)));
+            return (!steam_tool(id)).then(|| plain_name(value(&text, "name").unwrap_or(dir)));
         }
     }
     None
@@ -115,14 +116,6 @@ fn steam_place(path: &str) -> Option<(&str, &str)> {
     let at = path.to_ascii_lowercase().find(MARK)?;
     let (dir, _) = path[at + MARK.len()..].split_once('\\')?;
     Some((&path[..at + "\\steamapps".len()], dir))
-}
-
-/// Steam の記録（`"name"  "Apex Legends"` が並ぶ）から値を取る。
-fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    text.lines().find_map(|l| {
-        let mut p = l.trim().split('"');
-        (p.nth(1)?.eq_ignore_ascii_case(key)).then(|| p.nth(1)).flatten()
-    })
 }
 
 fn epic(path: &str) -> Option<String> {
@@ -140,11 +133,7 @@ fn epic_item(text: &str, path: &str) -> Option<String> {
     }
     // Unreal Engine などの道具も同じ所に並ぶ
     let game = j["AppCategories"].as_array().is_none_or(|c| c.iter().any(|c| c == "games"));
-    game.then(|| j["DisplayName"].as_str().map(clean)).flatten()
-}
-
-fn clean(name: &str) -> String {
-    name.replace(['™', '®', '©'], "").trim().into()
+    game.then(|| j["DisplayName"].as_str().map(plain_name)).flatten()
 }
 
 /// 自動で見つかるゲームを、録らないことにする。
@@ -176,7 +165,7 @@ mod tests {
         assert_eq!(steam_place(r"C:\Program Files (x86)\Steam\steam.exe"), None);
         let text = "\"AppState\"\n{\n\t\"appid\"\t\t\"1238860\"\n\t\"name\"\t\t\"Battlefield 4™ \"\n\t\"installdir\"\t\t\"Battlefield 4\"\n}";
         assert_eq!((value(text, "appid"), value(text, "installdir"), value(text, "size")), (Some("1238860"), Some("Battlefield 4"), None));
-        assert_eq!(clean(value(text, "name").unwrap()), "Battlefield 4");
+        assert_eq!(plain_name(value(text, "name").unwrap()), "Battlefield 4");
     }
 
     #[test]
