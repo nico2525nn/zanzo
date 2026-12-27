@@ -13,7 +13,8 @@ $stamp="$env:USERPROFILE\zanzo-dev\last.txt"
 # 前の検査で自分が送ったキーは、利用者の操作に数えない
 $own=(Get-Content $stamp -EA 0) -eq [string][Z.I]::Last()
 $front=(Get-Process -Id ([Z.I]::Front()) -EA 0).ProcessName
-if(($front -like 'r5apex*' -and $args[0] -ne 'apex') -or ([Z.I]::Idle() -lt 120 -and !$own -and !(Test-Path "$PSScriptRoot\go"))){ "使っているので中止（前面 $front、最後の操作から $([Z.I]::Idle()) 秒）"; $busy=$true } else { $busy=$false }
+$night=(Get-Date).Hour -ge 22 -or (Get-Date).Hour -lt 9 # 窓も音も出るので、夜は動かさない
+if($night -or $front -like 'r5apex*' -or ([Z.I]::Idle() -lt 120 -and !$own -and !(Test-Path "$PSScriptRoot\go"))){ "使っているので中止（前面 $front、最後の操作から $([Z.I]::Idle()) 秒）"; $busy=$true } else { $busy=$false }
 function Mark-Own { [Z.I]::Last() | Set-Content $stamp }
 
 # コピーの検査。利用者のクリップボードに文字以外が入っていたら、壊さないよう試さない。終わったら元に戻す

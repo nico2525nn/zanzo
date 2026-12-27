@@ -1,4 +1,4 @@
-//! 録画を検査するための窓。毎秒ちょうどに白く光って鳴り、1コマごとに番号を描く。
+//! 録画を検査するための窓。毎秒ちょうどに小さな印が出て鳴り、1コマごとに番号を描く。
 //!
 //! `zanzo-testcard [--seconds 20] [--uncapped | --fps 130] [--size 2560x1440 | --full] [--still] [--load 40] [--volume 0.02] [--log 描いた記録.csv]`
 
@@ -33,6 +33,9 @@ mod card {
     use windows::Win32::UI::WindowsAndMessaging::*;
     use windows::core::{Interface, w};
 
+    /// 番号と、毎秒の印の明るさ。
+    const MARK: [f32; 4] = [0.4, 0.4, 0.4, 1.0];
+    const DARK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
     const SECOND: i64 = 10_000_000;
 
     unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -155,8 +158,8 @@ mod card {
                 let view = view.context("view")?;
                 let now = clock::now();
                 let flash = now % SECOND < SECOND / 20;
-                let g = if flash { 1.0 } else { 0.15 };
-                context.ClearRenderTargetView(&view, &[g, g, g, 1.0]);
+                // 画面全体は光らせない。近くに寝ている人がいるかもしれない
+                context.ClearRenderTargetView(&view, &[0.03, 0.03, 0.03, 1.0]);
                 for i in 0..load as usize {
                     context.CopyResource(&heavy[i % 2], &heavy[(i + 1) % 2]);
                 }
@@ -165,10 +168,11 @@ mod card {
                 for bit in 0..24 {
                     let on = id >> bit & 1 == 1;
                     let x = 40 + bit * 50;
-                    context.ClearView(&view, &if on { [1.0, 1.0, 1.0, 1.0] } else { [0.0, 0.0, 0.0, 1.0] }, Some(&[RECT { left: x, top: 600, right: x + 40, bottom: 680 }]));
+                    context.ClearView(&view, &if on { MARK } else { DARK }, Some(&[RECT { left: x, top: 600, right: x + 40, bottom: 680 }]));
                 }
+                context.ClearView(&view, &if flash { MARK } else { DARK }, Some(&[RECT { left: 600, top: 450, right: 700, bottom: 560 }]));
                 let x = (id * 11 % 1200) as i32;
-                context.ClearView(&view, &[0.2, 0.7, 1.0, 1.0], Some(&[RECT { left: x, top: 100, right: x + 80, bottom: 400 }]));
+                context.ClearView(&view, &[0.05, 0.2, 0.3, 1.0], Some(&[RECT { left: x, top: 100, right: x + 80, bottom: 400 }]));
                 let r = if uncapped { chain.Present(0, DXGI_PRESENT_ALLOW_TEARING) } else { chain.Present(1, DXGI_PRESENT(0)) };
                 r.ok()?;
                 if let Some(f) = &mut record {
