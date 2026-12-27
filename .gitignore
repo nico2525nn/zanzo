@@ -1,0 +1,14 @@
+/build*/
+/out/
+/.vs/
+/.vscode/
+CMakeUserPresets.json
+*.user
+*.pdb
+# 録画データ・個人のログは入れない
+*.mp4
+*.m4s
+*.mkv
+*.etl
+/local/
+/target/
