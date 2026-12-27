@@ -52,7 +52,7 @@ pub fn steam(c: &Config, go: bool, only: Option<&str>, step: impl FnMut(&Tally) 
     let place = paths::steam()?;
     let history = std::env::var_os("LOCALAPPDATA").map(|p| Path::new(&p).join("steam-rec-guard/audio-adjust.tsv"));
     let drift = Drift::read(&place, history.as_deref(), paths::utc_offset(0));
-    Ok(steam::run(&place, &c.clips, &drift, go, only, step))
+    steam::run(&place, &paths::shelf(c)?, &drift, go, only, step)
 }
 
 /// `<name>.log` に1行書く。大きくなりすぎたら古い分を捨てる。

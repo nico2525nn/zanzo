@@ -184,7 +184,7 @@ fn main() {
             }),
             ("settings", |s| s.page = Page::Settings),
             ("clip", |s| {
-                s.clips = zanzo_core::clip::list(&s.config.clips);
+                s.clips = zanzo_pc::paths::shelf(&s.config).and_then(|x| zanzo_core::clip::list(&x)).unwrap_or_default();
                 if let Some(c) = s.clips.first().cloned() {
                     work::open_clip(s, c);
                 }

@@ -83,7 +83,7 @@ pub fn run() -> Result<()> {
         // もう動いている。スタートメニューから開こうとしているので、画面を出す
         return zanzo_pc::link::ask(&Request::OpenOverlay).map(drop).map_err(|_| e);
     }
-    zanzo_core::clip::recover(&config.clips);
+    zanzo_core::clip::recover(&paths::shelf(&config)?);
     let sounds = Arc::new(Sounds::new(config.overlay.volume));
     APP.set(Mutex::new(App { config, recorder: None, rest_until: 0, trouble: None, bad_keys: Vec::new(), keys_free_until: 0, told: (None, 0), jobs: Vec::new(), screens: Vec::new(), starting: None, sounds, window: 0, in_game: false, drawn: None, greeted: Vec::new(), front: (0, 0) })).ok();
     unsafe {
@@ -539,7 +539,7 @@ fn copy_now(pressed: Ticks) -> Result<()> {
 /// `pressed` から直前の数十秒を保存する。録れていない所があれば、保存した上で失敗として返す。
 fn save(pressed: Ticks) -> Result<Clip> {
     let l = last(pressed)?;
-    let clip = Clip::create(&l.c.clips, New { media: &l.media, format: &l.format, name: l.name, from: l.from, to: l.to, voice: l.c.audio.voice, marks: &l.marks, origin: None, note: None })?;
+    let clip = Clip::create(&paths::shelf(&l.c)?, New { media: &l.media, format: &l.format, name: l.name, from: l.from, to: l.to, voice: l.c.audio.voice, marks: &l.marks, origin: None, note: None })?;
     if let Err(e) = zanzo_pc::after_save(&l.c, &clip.path()) {
         log(&format!("{e:#}"));
     }

@@ -168,7 +168,7 @@ pub fn save(s: &mut State, as_new: bool) {
                 let m = media.slice(from - margin, to + margin)?;
                 let name = zanzo_pc::stamp(format.epoch_ms + to / 10_000);
                 let new = New { media: &m, format: &format, name, from, to, voice, marks: &marks, origin: None, note: None };
-                let clip = Clip::create(&c.clips, new)?;
+                let clip = Clip::create(&paths::shelf(&c)?, new)?;
                 if let Err(e) = zanzo_pc::after_save(&c, &clip.path()) {
                     zanzo_pc::log("ui", &format!("{e:#}"));
                 }
@@ -286,8 +286,11 @@ pub fn library(s: &mut State) {
     if !s.usable() {
         return;
     }
-    let root = s.config.clips.clone();
-    spawn(s, move || clip::list(&root), |s, v, _| s.clips = v);
+    let c = s.config.clone();
+    spawn(s, move || clip::list(&paths::shelf(&c)?), |s, r, _| match r {
+        Ok(v) => s.clips = v,
+        Err(e) => s.say(format!("{e:#}"), Tone::Bad),
+    });
     if !s.import.scanned && !s.import.running {
         s.import.scanned = true;
         let c = s.config.clone();

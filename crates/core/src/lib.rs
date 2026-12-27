@@ -5,6 +5,7 @@
 pub mod align;
 pub mod clip;
 pub mod config;
+pub mod db;
 pub mod lang;
 pub mod media;
 pub mod mp4;

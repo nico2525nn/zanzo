@@ -4,7 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use zanzo_core::clip::{self, Clip, New};
+use zanzo_core::db::{Db, Value};
+use zanzo_core::clip::{self, Clip, New, Shelf};
 use zanzo_core::media::{Media, ReadAt, Source};
 use zanzo_core::ring::{self, Format, Writer};
 use zanzo_core::steam::{self, Drift, Sound};
@@ -162,7 +163,7 @@ fn reordered_frames_keep_their_order_and_timing() {
         let root = d.0.join("clips");
         let from = all.start;
         let new = New { from: from + secs(2.4), to: from + secs(7.7), ..new_clip(&all, &f, 0.0, 1.0) };
-        let mut c = Clip::create(&root, new).unwrap();
+        let mut c = Clip::create(&shelf(&root), new).unwrap();
         let (l, s) = beats(&c.path());
         assert_eq!((l.len(), s.len()), (5, 5), "{l:?} {s:?}");
         assert!((l[0] - 0.6).abs() < 0.02 && l.iter().zip(&s).all(|(l, s)| (l - s).abs() < 0.03), "{l:?} {s:?}");
@@ -240,7 +241,7 @@ fn a_clip_can_shrink_and_grow_again_without_losing_or_doubling_data() {
     record(&d.0.join("ring"), &m, 900 * SECOND);
     let (all, f) = ring::snapshot(&d.0.join("ring"), 900 * SECOND).unwrap();
     let root = d.0.join("clips");
-    let mut c = Clip::create(&root, new_clip(&all, &f, 3.0, 8.0)).unwrap();
+    let mut c = Clip::create(&shelf(&root), new_clip(&all, &f, 3.0, 8.0)).unwrap();
     assert_eq!(c.path().file_name().unwrap(), "試合- 1-2.mp4");
     assert_eq!(frames(&c.path()).len(), 300);
     let raw: u64 = all.video.samples.iter().chain(&all.audio.as_ref().unwrap().samples).map(|s| u64::from(s.size)).sum();
@@ -269,10 +270,10 @@ fn a_clip_can_shrink_and_grow_again_without_losing_or_doubling_data() {
     c.rename("新しい名前").unwrap();
     c.recut(EPOCH + secs(4.0), EPOCH + secs(6.0), false).unwrap();
     c.drop_margin().unwrap();
-    let names: Vec<_> = clip::list(&root).iter().map(|c| c.info.name.clone()).collect();
+    let names: Vec<_> = clip::list(&shelf(&root)).unwrap().iter().map(|c| c.info.name.clone()).collect();
     assert_eq!(names.len(), 2);
     assert!(names.contains(&"新しい名前".to_string()));
-    assert!(clip::list(&root).iter().all(|c| c.media().is_ok()));
+    assert!(clip::list(&shelf(&root)).unwrap().iter().all(|c| c.media().is_ok()));
 }
 
 #[test]
@@ -310,7 +311,7 @@ fn my_voice_can_be_added_and_removed_after_saving() {
     };
     let root = d.0.join("clips");
     let at = |s: f64| EPOCH + secs(s);
-    let mut c = Clip::create(&root, new_clip(&all, &f, 1.0, 3.0)).unwrap();
+    let mut c = Clip::create(&shelf(&root), new_clip(&all, &f, 1.0, 3.0)).unwrap();
     assert!(!voiced(&c.path()) && !c.voice());
     // 声を入れないファイルには、声が残っていない
     assert!(!fs::read(c.path()).unwrap().windows(64).any(|w| w == [0x5a; 64]));
@@ -327,8 +328,25 @@ fn my_voice_can_be_added_and_removed_after_saving() {
     // マイクを録っていなければ、頼まれても声なし
     let mut plain = all.clone();
     plain.voiced = None;
-    let c = Clip::create(&root, New { voice: true, ..new_clip(&plain, &f, 1.0, 3.0) }).unwrap();
+    let c = Clip::create(&shelf(&root), New { voice: true, ..new_clip(&plain, &f, 1.0, 3.0) }).unwrap();
     assert!(!c.voice());
+}
+
+const DB: &str = ".zanzo/clips.db";
+/// 試験では、一覧も同じフォルダに置く。まとめて写せるように。
+fn shelf(root: &Path) -> Shelf {
+    Shelf { clips: root.into(), data: root.join(".zanzo") }
+}
+
+fn margin_name(root: &Path) -> String {
+    Db::open(&root.join(DB), false).unwrap().rows("SELECT margin FROM cuts WHERE pending = 0", &[], |r| r.text(0)).unwrap().remove(0)
+}
+
+/// `new` の範囲へ「これから入れ替える」と書いた所で落ちた形にする。
+fn about_to_become(root: &Path, new: &Path) {
+    let db = Db::open(&root.join(DB), false).unwrap();
+    db.run("ATTACH ? AS new", &[Value::Text(new.join(DB).to_str().unwrap())]).unwrap();
+    db.exec("INSERT INTO cuts SELECT clip, 1, start, stop, size, mark_a, mark_b, margin, voice FROM new.cuts WHERE pending = 0").unwrap();
 }
 
 #[test]
@@ -338,7 +356,7 @@ fn a_crash_while_recutting_keeps_one_consistent_version() {
     record(&d.0.join("ring"), &m, 900 * SECOND);
     let (all, f) = ring::snapshot(&d.0.join("ring"), 900 * SECOND).unwrap();
     let root = d.0.join("clips");
-    let mut c = Clip::create(&root, new_clip(&all, &f, 2.0, 5.0)).unwrap();
+    let mut c = Clip::create(&shelf(&root), new_clip(&all, &f, 2.0, 5.0)).unwrap();
     let copy = |to: &str| {
         let out = d.0.join(to);
         fs::remove_dir_all(&out).ok();
@@ -348,11 +366,7 @@ fn a_crash_while_recutting_keeps_one_consistent_version() {
     let before = copy("before");
     c.recut(EPOCH + secs(1.0), EPOCH + secs(6.0), false).unwrap();
     let after = copy("after");
-    let json = format!(".zanzo/{}.json", c.id);
-    let read = |r: &Path| serde_json::from_slice::<serde_json::Value>(&fs::read(r.join(&json)).unwrap()).unwrap();
-    let mut mid = read(&before);
-    mid["pending"] = read(&after)["cut"].clone();
-    let margin = |r: &Path| r.join(".zanzo").join(read(r)["cut"]["margin"].as_str().unwrap());
+    let margin = |r: &Path| r.join(".zanzo").join(margin_name(r));
     for (swapped, seconds) in [(false, 3.0), (true, 5.0)] {
         // 余白は新旧両方ある。MP4 だけが、入れ替わる前か後か
         let root = d.0.join("mid");
@@ -361,13 +375,15 @@ fn a_crash_while_recutting_keeps_one_consistent_version() {
         for from in [&before, &after] {
             fs::copy(margin(from), root.join(".zanzo").join(margin(from).file_name().unwrap())).unwrap();
         }
-        fs::write(root.join(&json), mid.to_string()).unwrap();
-        let list = clip::list(&root);
+        fs::copy(before.join(DB), root.join(DB)).unwrap();
+        about_to_become(&root, &after);
+        Db::open(&root.join(DB), false).unwrap().run("UPDATE clips SET folder = ?", &[Value::Text(root.to_str().unwrap())]).unwrap();
+        let list = clip::list(&shelf(&root)).unwrap();
         assert_eq!(list.len(), 1);
         let c = &list[0];
         assert!((zanzo_core::to_secs(c.to() - c.from()) - seconds).abs() < 0.01);
         assert_eq!(c.media().unwrap().video.samples.len(), 480);
-        clip::recover(&root);
+        clip::recover(&shelf(&root));
         assert_eq!(fs::read_dir(root.join(".zanzo")).unwrap().count(), 3);
     }
 }
@@ -385,22 +401,80 @@ fn listing_never_disturbs_work_in_progress() {
     std::thread::scope(|t| {
         for _ in 0..2 {
             t.spawn(|| while !stop.load(Relaxed) {
-                clip::list(&root);
-                clip::recover(&root);
+                clip::list(&shelf(&root)).unwrap();
+                clip::recover(&shelf(&root));
             });
         }
-        let mut c = Clip::create(&root, new_clip(&all, &f, 2.0, 5.0)).unwrap();
+        let mut c = Clip::create(&shelf(&root), new_clip(&all, &f, 2.0, 5.0)).unwrap();
         for i in 0..20 {
             // 始点が同じでも、別のクリップになる
-            Clip::create(&root, new_clip(&all, &f, 1.0, 3.0 + f64::from(i) * 0.1)).unwrap();
+            Clip::create(&shelf(&root), new_clip(&all, &f, 1.0, 3.0 + f64::from(i) * 0.1)).unwrap();
             c.recut(EPOCH + secs(f64::from(i % 3)), EPOCH + secs(4.0), false).unwrap();
             assert_eq!(c.media().unwrap().video.samples.len(), 480);
         }
         stop.store(true, Relaxed);
     });
-    let list = clip::list(&root);
+    let list = clip::list(&shelf(&root)).unwrap();
     assert_eq!(list.len(), 21);
     assert!(list.iter().all(|c| c.media().unwrap().video.samples.len() == 480));
+}
+
+/// 消しても行は残る。ごみ箱から戻せば並び、同じ名前で保存し直せば入れ替わる。
+#[test]
+fn a_deleted_clip_can_come_back() {
+    let d = Dir::new("trash");
+    let m = open(&sample(&d.0, 6));
+    record(&d.0.join("ring"), &m, 900 * SECOND);
+    let (all, f) = ring::snapshot(&d.0.join("ring"), 900 * SECOND).unwrap();
+    let root = d.0.join("clips");
+    let marks = [EPOCH + secs(1.5), EPOCH + secs(2.5)];
+    let c = Clip::create(&shelf(&root), New { marks: &marks, note: Some("メモ".into()), ..new_clip(&all, &f, 1.0, 3.0) }).unwrap();
+    assert_eq!(clip::list(&shelf(&root)).unwrap()[0].info, c.info);
+    let bin = d.0.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let files = c.files();
+    files.iter().for_each(|p| fs::rename(p, bin.join(p.file_name().unwrap())).unwrap());
+    assert!(clip::list(&shelf(&root)).unwrap().is_empty());
+    files.iter().for_each(|p| fs::rename(bin.join(p.file_name().unwrap()), p).unwrap());
+    let back = clip::list(&shelf(&root)).unwrap();
+    assert_eq!(back[0].info, c.info);
+    assert!(back[0].media().is_ok());
+    files.iter().for_each(|p| fs::remove_file(p).unwrap());
+    let new = Clip::create(&shelf(&root), new_clip(&all, &f, 1.0, 4.0)).unwrap();
+    let list = clip::list(&shelf(&root)).unwrap();
+    assert_eq!((list.len(), &list[0].id), (1, &new.id));
+}
+
+/// 保存先を変えても前のクリップは並び、動画ごと移しても見つかる。
+#[test]
+fn clips_survive_a_change_of_folder() {
+    let d = Dir::new("move");
+    let m = open(&sample(&d.0, 6));
+    record(&d.0.join("ring"), &m, 900 * SECOND);
+    let (all, f) = ring::snapshot(&d.0.join("ring"), 900 * SECOND).unwrap();
+    let at = |x: &str| Shelf { clips: d.0.join(x), data: d.0.join("data") };
+    Clip::create(&at("one"), new_clip(&all, &f, 1.0, 3.0)).unwrap();
+    Clip::create(&at("two"), new_clip(&all, &f, 1.0, 3.0)).unwrap();
+    assert_eq!(clip::list(&at("two")).unwrap().len(), 2);
+    fs::rename(d.0.join("one"), d.0.join("three")).unwrap();
+    fs::rename(d.0.join("two"), d.0.join("four")).unwrap();
+    assert!(clip::list(&at("two")).unwrap().is_empty());
+    let mut c = clip::list(&at("three")).unwrap().remove(0);
+    assert!(c.path().starts_with(d.0.join("three")));
+    c.recut(EPOCH, EPOCH + secs(6.0), false).unwrap();
+    // 余白がなくなれば、隠しフォルダも残らない
+    assert!(!d.0.join("three/.zanzo").exists());
+    assert_eq!(clip::list(&at("two")).unwrap()[0].info, c.info);
+}
+
+/// 一覧が壊れていたら、空とは言わずに知らせる。
+#[test]
+fn a_broken_list_is_not_an_empty_one() {
+    let d = Dir::new("broken");
+    fs::create_dir_all(d.0.join(".zanzo")).unwrap();
+    assert!(clip::list(&shelf(&d.0)).unwrap().is_empty());
+    fs::write(d.0.join(DB), "x".repeat(5000)).unwrap();
+    assert!(clip::list(&shelf(&d.0)).is_err());
 }
 
 #[test]
@@ -410,17 +484,16 @@ fn a_save_that_died_is_cleaned_up() {
     record(&d.0.join("ring"), &m, 900 * SECOND);
     let (all, f) = ring::snapshot(&d.0.join("ring"), 900 * SECOND).unwrap();
     let root = d.0.join("clips");
-    let c = Clip::create(&root, new_clip(&all, &f, 1.0, 3.0)).unwrap();
+    let c = Clip::create(&shelf(&root), new_clip(&all, &f, 1.0, 3.0)).unwrap();
     // MP4 を書く前に落ちた形に戻す
-    let json = root.join(format!(".zanzo/{}.json", c.id));
-    let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
-    v["pending"] = v["cut"].clone();
-    v["cut"] = serde_json::json!({"from": 0, "to": 0, "size": 0, "margin": null});
-    fs::write(&json, v.to_string()).unwrap();
+    let db = Db::open(&root.join(DB), false).unwrap();
+    db.exec("INSERT INTO cuts SELECT clip, 1, start, stop, size, mark_a, mark_b, margin, voice FROM cuts;
+             UPDATE cuts SET start = 0, stop = 0, size = 0, margin = NULL WHERE pending = 0").unwrap();
+    drop(db);
     fs::write(c.path(), []).unwrap();
-    assert!(clip::list(&root).is_empty());
-    clip::recover(&root);
-    let left: Vec<_> = walk(&root).into_iter().filter(|p| p.file_name().unwrap() != "lock").collect();
+    assert!(clip::list(&shelf(&root)).unwrap().is_empty());
+    clip::recover(&shelf(&root));
+    let left: Vec<_> = walk(&root).into_iter().filter(|p| !["clips.lock", "clips.db"].contains(&p.file_name().unwrap().to_str().unwrap())).collect();
     assert!(left.is_empty(), "{left:?}");
 }
 
@@ -455,22 +528,22 @@ fn a_crash_between_equal_sizes_loses_nothing() {
     record_as(&d.0.join("ring"), 1, &m, &all, &format, 900 * SECOND);
     let (all, f) = ring::snapshot(&d.0.join("ring"), 900 * SECOND).unwrap();
     let root = d.0.join("clips");
-    let mut c = Clip::create(&root, new_clip(&all, &f, 2.1, 4.0)).unwrap();
-    let (json, mp4) = (root.join(format!(".zanzo/{}.json", c.id)), c.path());
-    let old = (fs::read(&json).unwrap(), fs::read(&mp4).unwrap());
-    let margin = |v: &serde_json::Value| root.join(".zanzo").join(v["cut"]["margin"].as_str().unwrap());
-    let mut mid: serde_json::Value = serde_json::from_slice(&old.0).unwrap();
-    let kept = (margin(&mid), fs::read(margin(&mid)).unwrap());
+    let mut c = Clip::create(&shelf(&root), new_clip(&all, &f, 2.1, 4.0)).unwrap();
+    let mp4 = c.path();
+    let old = (fs::read(root.join(DB)).unwrap(), fs::read(&mp4).unwrap());
+    let margin = root.join(".zanzo").join(margin_name(&root));
+    let kept = (margin.clone(), fs::read(margin).unwrap());
     c.recut(EPOCH + secs(2.3), EPOCH + secs(4.0), false).unwrap();
     assert_eq!(fs::metadata(&mp4).unwrap().len() as usize, old.1.len());
-    // json に「これから入れ替える」と書いた所で落ちた形に戻す
-    let new: serde_json::Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
-    mid["pending"] = new["cut"].clone();
-    fs::write(&json, mid.to_string()).unwrap();
+    let after = d.0.join("after");
+    fs::create_dir_all(after.join(".zanzo")).unwrap();
+    fs::rename(root.join(DB), after.join(DB)).unwrap();
+    fs::write(root.join(DB), &old.0).unwrap();
+    about_to_become(&root, &after);
     fs::write(&mp4, &old.1).unwrap();
     fs::write(&kept.0, &kept.1).unwrap();
-    clip::recover(&root);
-    let c = &clip::list(&root)[0];
+    clip::recover(&shelf(&root));
+    let c = &clip::list(&shelf(&root)).unwrap()[0];
     assert!((c.from() - EPOCH - secs(2.1)).abs() < SECOND / 100);
     assert_eq!(c.media().unwrap().video.samples.len(), 360);
 }
@@ -507,7 +580,7 @@ fn margin_sound_survives_a_silent_cut() {
     let part: Vec<_> = tracks(&m).into_iter().filter(|(v, s)| *v || s.pts < 45 * SECOND / 10).collect();
     record_as(&d.0.join("ring"), 1, &m, &part, &format, 900 * SECOND);
     let (all, f) = ring::snapshot(&d.0.join("ring"), 900 * SECOND).unwrap();
-    let mut c = Clip::create(&d.0.join("clips"), new_clip(&all, &f, 6.0, 9.0)).unwrap();
+    let mut c = Clip::create(&shelf(&d.0.join("clips")), new_clip(&all, &f, 6.0, 9.0)).unwrap();
     assert!(open(&c.path()).audio.is_none());
     c.recut(EPOCH, EPOCH + secs(10.0), false).unwrap();
     assert_eq!(beats(&c.path()).1.len(), 5);
@@ -587,8 +660,9 @@ fn a_failed_save_leaves_nothing_behind() {
     let cut: Source = Arc::new(vec![0u8; 100]);
     *all.sources.last_mut().unwrap() = cut;
     let root = d.0.join("clips");
-    assert!(Clip::create(&root, new_clip(&all, &f, 0.0, 3.0)).is_err());
-    let left: Vec<_> = walk(&root).into_iter().filter(|p| p.file_name().unwrap() != "lock").collect();
+    assert!(Clip::create(&shelf(&root), new_clip(&all, &f, 0.0, 3.0)).is_err());
+    assert!(clip::list(&shelf(&root)).unwrap().is_empty());
+    let left: Vec<_> = walk(&root).into_iter().filter(|p| !["clips.lock", "clips.db"].contains(&p.file_name().unwrap().to_str().unwrap())).collect();
     assert!(left.is_empty(), "{left:?}");
 }
 fn walk(p: &Path) -> Vec<PathBuf> {
@@ -637,7 +711,7 @@ fn steam_clips_come_in_with_their_sound_fixed() {
     let drift = Drift::read(&steam, None, 32_400);
     assert_eq!(drift.len(), 1);
     let root = d.0.join("clips");
-    let (c, sound) = steam::import(&found[0], &root, "Apex Legends", &drift).unwrap();
+    let (c, sound) = steam::import(&found[0], &shelf(&root), "Apex Legends", &drift).unwrap();
     assert_eq!(sound, Sound::Fixed(secs(1.5)));
     assert_eq!(c.info.recorded_ms, 1_798_181_550_000);
     let (l, s) = beats(&c.path());
@@ -651,7 +725,7 @@ fn steam_clips_come_in_with_their_sound_fixed() {
     fs::write(clip.join("clip.pb"), [0xff; 40]).unwrap();
     fs::remove_file(clip.join("video/bg_1172470_20261225_014148/chunk-stream0-00003.m4s")).unwrap();
     let again = steam::scan(&lib[0]);
-    let (c, _) = steam::import(&again[0], &root, "Apex Legends", &Drift::default()).unwrap();
+    let (c, _) = steam::import(&again[0], &shelf(&root), "Apex Legends", &Drift::default()).unwrap();
     assert_eq!(frames(&c.path()).len(), 360);
 }
 
@@ -664,7 +738,7 @@ fn a_real_steam_clip() {
     fs::create_dir_all(d.0.join("clips")).unwrap();
     std::os::unix::fs::symlink(&dir, d.0.join("clips").join(dir.file_name().unwrap())).unwrap();
     let found = steam::scan(&d.0);
-    let (c, _) = steam::import(&found[0], &d.0.join("out"), "Apex Legends", &Drift::default()).unwrap();
+    let (c, _) = steam::import(&found[0], &shelf(&d.0.join("out")), "Apex Legends", &Drift::default()).unwrap();
     let f = frames(&c.path());
     println!("{:?} {:?} {}コマ {:?} {:?}", found[0].name, c.info.recorded_ms, f.len(), c.bytes(), c.info.note);
     // 元の断片をつないだものと、同じコマが同じ間隔で並ぶ

@@ -26,7 +26,7 @@ fn main() -> anyhow::Result<()> {
         Some("reload") => Request::Reload,
         Some("quit") => Request::Quit,
         Some("clips") => {
-            for c in zanzo_core::clip::list(&paths::config()?.clips) {
+            for c in zanzo_core::clip::list(&paths::shelf(&paths::config()?)?)? {
                 println!("{}\t{:.1}s\t{}", c.id, zanzo_core::to_secs(c.to() - c.from()), c.path().display());
             }
             return Ok(());

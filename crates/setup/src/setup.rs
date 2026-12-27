@@ -169,7 +169,7 @@ fn uninstall(quiet: bool) -> Result<()> {
     }
     CURRENT_USER.create(RUN).and_then(|k| k.remove_value("Zanzo")).ok();
     fs::remove_file(shortcut()?).ok();
-    for f in ["zanzo.log", "zanzo.old.log", "ui.log", "ui.old.log", "buffers.txt"] {
+    for f in ["zanzo.log", "zanzo.old.log", "ui.log", "ui.old.log", "buffers.txt", "clips.lock"] {
         fs::remove_file(home.join(f)).ok();
     }
     if settings {

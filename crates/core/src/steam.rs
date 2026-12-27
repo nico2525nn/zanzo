@@ -3,7 +3,7 @@
 //! Steam のフォルダは読むだけで、書き込みも削除もしない。形式は公開されていないので、
 //! 知らない項目は無視し、一部が読めなくても残りで取り込む。
 
-use crate::clip::{Clip, New};
+use crate::clip::{Clip, New, Shelf};
 use crate::media::{Media, Source};
 use crate::ring::Format;
 use crate::lang::tr;
@@ -241,8 +241,8 @@ fn title(app: u64) -> String {
 }
 
 /// 全部を調べる。`go` なら、まだのものを取り込む。1本ごとに `step` を呼び、`false` ならやめる。
-pub fn run(steam: &Path, root: &Path, drift: &Drift, go: bool, only: Option<&str>, mut step: impl FnMut(&Tally) -> bool) -> Tally {
-    let have: std::collections::HashSet<_> = crate::clip::list(root).into_iter().filter_map(|c| c.info.origin).collect();
+pub fn run(steam: &Path, shelf: &Shelf, drift: &Drift, go: bool, only: Option<&str>, mut step: impl FnMut(&Tally) -> bool) -> Result<Tally> {
+    let have: std::collections::HashSet<_> = crate::clip::list(shelf)?.into_iter().filter_map(|c| c.info.origin).collect();
     let all: Vec<Found> = libraries(steam).iter().flat_map(|l| scan(l)).filter(|f| only.is_none_or(|o| f.id.contains(o))).collect();
     let (old, new): (Vec<_>, Vec<_>) = all.into_iter().partition(|f| have.contains(&format!("steam:{}", f.id)));
     let mut t = Tally { found: new.len(), already: old.len(), ..Default::default() };
@@ -251,7 +251,7 @@ pub fn run(steam: &Path, root: &Path, drift: &Drift, go: bool, only: Option<&str
     }
     for f in new {
         let sound = if go {
-            import(&f, root, &title(f.app), drift).map(|(_, s)| s)
+            import(&f, shelf, &title(f.app), drift).map(|(_, s)| s)
         } else {
             Ok(f.recorded_ms.map_or(Sound::Unknown, |ms| drift.at(ms)))
         };
@@ -270,11 +270,11 @@ pub fn run(steam: &Path, root: &Path, drift: &Drift, go: bool, only: Option<&str
             }
         }
     }
-    t
+    Ok(t)
 }
 
 /// 1本をコピーして取り込む。映像も音声も再圧縮しない。
-pub fn import(found: &Found, root: &Path, game: &str, drift: &Drift) -> Result<(Clip, Sound)> {
+pub fn import(found: &Found, shelf: &Shelf, game: &str, drift: &Drift) -> Result<(Clip, Sound)> {
     let videos = recordings(&found.dir);
     let video = videos.first().context("no video folder")?;
     let mut m = load(video)?;
@@ -316,7 +316,7 @@ pub fn import(found: &Found, root: &Path, game: &str, drift: &Drift) -> Result<(
         note = Some(note.map_or(more.clone(), |n| format!("{n} / {more}")));
     }
     let clip = Clip::create(
-        root,
+        shelf,
         New {
             media: &m,
             format: &format,

@@ -4,6 +4,7 @@
 use zanzo_core::lang::tr;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
+use zanzo_core::clip::Shelf;
 use zanzo_core::config::{Config, Language};
 
 /// 設定やログのフォルダ。`ZANZO_HOME` で変えられる（試験用）。
@@ -22,6 +23,10 @@ pub fn config() -> Result<Config> {
     let c = Config::load(&config_file()?, &videos, &home);
     use_language(c.as_ref().map_or(Language::Auto, |c| c.language));
     c
+}
+/// クリップの置き場所。
+pub fn shelf(c: &Config) -> Result<Shelf> {
+    Ok(Shelf { clips: c.clips.clone(), data: home()? })
 }
 pub fn use_language(l: Language) {
     zanzo_core::lang::set_japanese(l == Language::Ja || l == Language::Auto && system_japanese());
