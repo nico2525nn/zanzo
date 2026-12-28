@@ -1,9 +1,9 @@
 //! 帯と一覧に並べる、小さな絵。
 //!
 //! 要るキーフレームだけを詰めた短い動画を作り、GPU に復号と縮小をまとめて頼む。
-//! 再生部品にも小さな絵を作る機能はあるが、CPU で全画素を変換するので、1枚に 50ms（4K では 200ms）かかる。
+//! 普通に再生部品で位置を変えながら1枚ずつ取るより、ずっと速い。
 
-use rune::Pixels;
+use crate::scene::Picture;
 use zanzo_core::media::{Media, Sample, Track};
 use zanzo_core::{SECOND, Ticks, mp4};
 
@@ -11,7 +11,7 @@ use zanzo_core::{SECOND, Ticks, mp4};
 const EACH: Ticks = SECOND / 2;
 
 /// `media` の `times` に一番近い、手前のキーフレームを、幅 `width` の絵にする。だめだったものは `None`。
-pub fn make(media: &Media, times: &[Ticks], width: u32) -> Vec<Option<Pixels>> {
+pub fn make(media: &Media, times: &[Ticks], width: u32) -> Vec<Option<Picture>> {
     let samples = times.iter().enumerate().filter_map(|(i, t)| {
         let pts = EACH * i as Ticks;
         Some(Sample { pts, dts: pts, duration: EACH, ..media.video.samples[media.video.key_before(*t)?] })
@@ -30,67 +30,29 @@ pub fn make(media: &Media, times: &[Ticks], width: u32) -> Vec<Option<Pixels>> {
     })
 }
 
-#[cfg(windows)]
-pub use win::forget;
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "fake")))]
 use win::decode;
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "fake")))]
 mod win {
     use super::EACH;
+    use crate::gpu;
+    use crate::scene::Picture;
     use anyhow::{Context, Result};
-    use rune::Pixels;
-    use std::sync::Mutex;
-    use windows::Win32::Foundation::HMODULE;
-    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
-    use windows::Win32::Graphics::Direct3D11::*;
     use windows::Win32::Media::MediaFoundation::*;
-    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
     use windows::Win32::UI::Shell::SHCreateMemStream;
     use windows::core::Interface;
 
-    /// GPU の装置は、画面が開いている間だけ使い回す。
-    static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
-    struct Gpu(IMFDXGIDeviceManager);
-    unsafe impl Send for Gpu {}
-
-    /// 装置を手放す。作っている途中なら終わるのを待つので、画面を待たせないよう別のスレッドで。
-    pub fn forget() {
-        std::thread::spawn(|| *GPU.lock().unwrap_or_else(|e| e.into_inner()) = None);
-    }
-
-    fn open() -> Result<Gpu> {
-        unsafe {
-            MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
-            let mut device = None;
-            // 毎秒何十枚も作るわけではないので、ドライバーの内部スレッドは要らない
-            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
-            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut device), None, None)?;
-            let device: ID3D11Device = device.context("no GPU")?;
-            let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
-            let (mut token, mut manager) = (0, None);
-            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
-            let manager = manager.context("no device manager")?;
-            manager.ResetDevice(&device, token)?;
-            Ok(Gpu(manager))
-        }
-    }
-
-    pub fn decode(file: Vec<u8>, count: usize, (w, h): (u32, u32)) -> Result<Vec<Option<Pixels>>> {
+    pub fn decode(file: Vec<u8>, count: usize, (w, h): (u32, u32)) -> Result<Vec<Option<Picture>>> {
         let mut out = vec![None; count];
-        let mut gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = gpu::shared()?;
         unsafe {
-            CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok();
-            if gpu.is_none() {
-                *gpu = Some(open()?);
-            }
-            let manager = &gpu.as_ref().context("no GPU")?.0;
             let stream = MFCreateMFByteStreamOnStream(&SHCreateMemStream(Some(&file)).context("out of memory")?)?;
             stream.cast::<IMFAttributes>()?.SetString(&MF_BYTESTREAM_CONTENT_TYPE, windows::core::w!("video/mp4"))?;
             let mut at = None;
             MFCreateAttributes(&mut at, 3)?;
             let at = at.context("attributes")?;
-            at.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, manager)?;
+            at.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &gpu.manager)?;
             at.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
             at.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
             let reader = MFCreateSourceReaderFromByteStream(&stream, &at)?;
@@ -117,36 +79,25 @@ mod win {
         Ok(out)
     }
 
-    unsafe fn pixels(s: &IMFSample, w: u32, h: u32) -> Result<Pixels> {
+    unsafe fn pixels(s: &IMFSample, w: u32, h: u32) -> Result<Picture> {
         unsafe {
             let b = s.ConvertToContiguousBuffer()?;
             let (mut p, mut n) = (std::ptr::null_mut(), 0);
             b.Lock(&mut p, None, Some(&mut n))?;
             let size = (w * h * 4) as usize;
-            let mut rgba = std::slice::from_raw_parts(p, (n as usize).min(size)).to_vec();
+            let mut data = std::slice::from_raw_parts(p, (n as usize).min(size)).to_vec();
             b.Unlock()?;
-            rgba.resize(size, 0);
-            // BGRX で来る
-            rgba.chunks_exact_mut(4).for_each(|c| {
-                c.swap(0, 2);
-                c[3] = 255;
-            });
-            Ok(Pixels::from_rgba(w, h, rgba))
+            data.resize(size, 0);
+            // 4つ目は使われていない。不透明にする
+            data.chunks_exact_mut(4).for_each(|c| c[3] = 255);
+            Ok(Picture::new(w, h, data))
         }
     }
 }
 
-/// 開発用。ffmpeg で同じものを作る。
-#[cfg(not(windows))]
-fn decode(file: Vec<u8>, count: usize, (w, h): (u32, u32)) -> anyhow::Result<Vec<Option<Pixels>>> {
-    let at = std::env::temp_dir().join(format!("zanzo-still-{}-{:?}.mp4", std::process::id(), std::thread::current().id()));
-    std::fs::write(&at, file)?;
-    let o = std::process::Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&at)
-        .args(["-fps_mode", "passthrough", "-vf", &format!("scale={w}:{h},format=rgba"), "-f", "rawvideo", "-"]).output();
-    std::fs::remove_file(&at).ok();
-    let mut out: Vec<_> = o?.stdout.chunks_exact((w * h * 4) as usize).map(|c| Some(Pixels::from_rgba(w, h, c.to_vec()))).collect();
-    out.resize(count, None);
-    Ok(out)
+/// Windows の外では、色を変えた模様を返す。
+#[cfg(any(not(windows), feature = "fake"))]
+fn decode(_: Vec<u8>, count: usize, (w, h): (u32, u32)) -> anyhow::Result<Vec<Option<Picture>>> {
+    let one = |n: usize| (0..w * h).flat_map(move |i| [(i % w * 160 / w) as u8, (i / w * 160 / h) as u8, (n * 37 % 160) as u8, 255]).collect();
+    Ok((0..count).map(|n| Some(Picture::new(w, h, one(n)))).collect())
 }
-#[cfg(not(windows))]
-pub fn forget() {}

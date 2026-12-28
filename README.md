@@ -37,6 +37,6 @@ sh tools/package/pack.sh      # target/dist/ZanzoSetup.exe
 cargo test -p zanzo-core      # needs ffmpeg
 ```
 
-[Design notes](docs/SPEC.md) are in Japanese. Built with [Rune](https://github.com/anomalyco/rune). MIT.
+[Design notes](docs/SPEC.md) are in Japanese. MIT.
 
 <sub>Picture in the screenshot: Big Buck Bunny, © Blender Foundation, CC BY 3.0</sub>

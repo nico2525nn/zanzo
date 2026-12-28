@@ -39,6 +39,6 @@ sh tools/package/pack.sh      # target/dist/ZanzoSetup.exe
 cargo test -p zanzo-core      # ffmpeg が要る
 ```
 
-[仕様書](docs/SPEC.md)。画面は [Rune](https://github.com/anomalyco/rune) で作っています。MIT ライセンス。
+[仕様書](docs/SPEC.md)。MIT ライセンス。
 
 <sub>画面の映像：Big Buck Bunny, © Blender Foundation, CC BY 3.0</sub>

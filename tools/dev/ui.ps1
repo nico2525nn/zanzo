@@ -1,6 +1,6 @@
 # 実機で画面を開き、操作し、写真を out に残す。利用者が PC を触っている間は何もしない。
 param([switch]$Long)
-$d="$env:USERPROFILE\zanzo-dev"; $env:ZANZO_HOME="$d\home"; $env:ZANZO_PIPE='test'; $env:ZANZO_SHOW_IN_CAPTURE='1'; $env:RUST_BACKTRACE='1'; $env:RUNE_VIDEO_LOG='1'; $o="$d\out"
+$d="$env:USERPROFILE\zanzo-dev"; $env:ZANZO_HOME="$d\home"; $env:ZANZO_PIPE='test'; $env:ZANZO_SHOW_IN_CAPTURE='1'; $env:RUST_BACKTRACE='1'; $o="$d\out"
 Remove-Item $o,"$d\home" -Recurse -Force -EA 0; mkdir $o,"$d\home" | Out-Null
 Start-Transcript "$o\log.txt" | Out-Null
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing

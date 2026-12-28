@@ -1,7 +1,5 @@
 //! 前面の受け渡しなど、Windows そのものに頼むこと。
 
-#[cfg(not(windows))]
-use zanzo_core::lang::tr;
 #[cfg(windows)]
 pub use win::*;
 
@@ -9,20 +7,18 @@ pub use win::*;
 mod win {
     use crate::state::{Guest, State};
     use crate::view::PANEL;
+    use crate::window as screen;
     use crate::work;
     use anyhow::{Result, ensure};
-    use rune::{AppHandle, DisplayTarget, NativeDisplayId, OverlayPlacement};
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
     use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
     use std::time::{Duration, Instant};
-    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND};
-    use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, RECT};
     use windows::Win32::Graphics::Gdi::HMONITOR;
     use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
     use windows::Win32::System::Threading::CreateMutexW;
-    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows::Win32::UI::Shell::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
@@ -43,24 +39,12 @@ mod win {
     static ORDERS: OnceLock<Sender<Order>> = OnceLock::new();
 
     /// 画面を閉じてゲームに戻る。
-    pub fn close(_: &mut State, _: &mut rune::Tx) {
+    pub fn close() {
         if let Some(o) = ORDERS.get() {
             o.send(Order::Close).ok();
         }
     }
-
-    /// 窓の角を、Windows 11 の他の窓と同じ丸みにする。古い Windows では何も起きない。
-    pub fn round(w: &rune::WindowHandle) {
-        // 最初の1枚を CPU で描き終えるのを待たずに、GPU の準備を始める
-        rune::warm_gpu(rune::wgpu::Features::empty());
-        w.with_raw_handle(|h| {
-            if let rune::raw_window_handle::RawWindowHandle::Win32(h) = h.as_raw() {
-                let how = DWMWCP_ROUND;
-                unsafe { DwmSetWindowAttribute(HWND(h.hwnd.get() as _), DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const how).cast(), size_of_val(&how) as u32) }.ok();
-            }
-        })
-        .ok();
-    }
+    pub use screen::wake;
 
     pub fn only_one() -> bool {
         // 前の画面が終わりかけていることがある。すぐ諦めると、押したキーが無反応になる
@@ -93,7 +77,7 @@ mod win {
     }
 
     /// 画面の開け閉めを受け持つスレッドを始める。
-    pub fn control(screen: AppHandle<State>, first: Option<isize>, idle: Duration) {
+    pub fn control(first: Option<isize>, idle: Duration) {
         let (tx, rx) = channel();
         ORDERS.set(tx.clone()).ok();
         if let Some(game) = first {
@@ -102,7 +86,7 @@ mod win {
         std::thread::spawn(move || {
             loop {
                 watch(&tx);
-                run(&screen, &rx, idle);
+                run(&rx, idle);
                 // 先に抜けると伝える。返事の後に押されたキーは、新しい画面を起こす
                 ask(&Request::Leave { pid: std::process::id() }).ok();
                 // 行き違いで届いていたら、もう一度開く
@@ -110,14 +94,14 @@ mod win {
                 let Some(o) = missed else { break };
                 tx.send(o).ok();
             }
-            screen.quit();
+            screen::order(screen::Order::Quit);
             // 映像の後始末で止まることがあっても、居座らない
             std::thread::sleep(Duration::from_secs(2));
             std::process::exit(0);
         });
     }
 
-    fn run(screen: &AppHandle<State>, orders: &Receiver<Order>, idle: Duration) {
+    fn run(orders: &Receiver<Order>, idle: Duration) {
         let mut game: Option<HWND> = None;
         let mut hidden = Instant::now();
         let mut lost = false;
@@ -132,7 +116,7 @@ mod win {
             match orders.recv_timeout(wait) {
                 Ok(Order::Toggle(g)) if game.is_none() => {
                     let g = HWND(g as _);
-                    if show(screen, g) {
+                    if show(g) {
                         // 開くのを待つ間にもう一度押されていても、すぐ閉じない
                         let queued: Vec<_> = orders.try_iter().filter(|o| !matches!(o, Order::Toggle(_))).collect();
                         if let Some(tx) = ORDERS.get() {
@@ -144,12 +128,12 @@ mod win {
                         continue;
                     }
                     zanzo_pc::log("ui", "could not take the foreground; not opening");
-                    hide(screen, Some(g));
+                    hide(Some(g));
                     ask(&Request::Report { ok: false }).ok();
                 }
-                Ok(Order::Toggle(_) | Order::Close) => hide(screen, game),
+                Ok(Order::Toggle(_) | Order::Close) => hide(game),
                 Ok(Order::Told(e)) => {
-                    screen.update(move |s, _| match e {
+                    work::post(move |s: &mut State| match e {
                         Event::Saved { .. } if s.page == crate::state::Page::Library => work::library(s),
                         Event::Failed { why } => s.say(why, crate::state::Tone::Bad),
                         _ => {}
@@ -165,7 +149,7 @@ mod win {
                     if ours(unsafe { GetForegroundWindow() }) {
                         continue;
                     }
-                    hide(screen, None);
+                    hide(None);
                 }
                 Err(_) if work::active() || !lost && hidden.elapsed() < idle => continue,
                 Err(_) => return,
@@ -190,7 +174,7 @@ mod win {
         window::process(h) == std::process::id()
     }
 
-    fn show(screen: &AppHandle<State>, game: HWND) -> bool {
+    fn show(game: HWND) -> bool {
         // 開くキーの修飾キーが残っていると、最初の操作が別の意味に化ける。
         // 全部のキーは見ない。IME のキーなど、押していなくても「押されている」と返るものがある
         let began = Instant::now();
@@ -198,10 +182,9 @@ mod win {
         until(Duration::from_millis(150), || ![0x10, 0x11, 0x12, 0x5b, 0x5c].into_iter().any(held));
         let waited = began.elapsed();
         let monitor = window::monitor(game);
-        screen.place(DisplayTarget::Native(NativeDisplayId::Windows(monitor.0 as isize)), panel(monitor));
         let full = window::full(game);
         let guest = window::owner(game).filter(|_| window::big(game)).map(|path| Guest { name: games::call(&path, &window::title(game)), path, full });
-        screen.update(move |s, _| {
+        work::post(move |s: &mut State| {
             s.release();
             s.shown = true;
             if let Some(why) = s.unread.take() {
@@ -217,13 +200,17 @@ mod win {
             };
             work::live(s);
         });
-        screen.open();
-        screen.focus();
+        let hwnd = screen::handle();
+        let focus = || {
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+        };
+        screen::order(screen::Order::Open(panel(monitor)));
         // 初めての起動では、窓ができるまでに時間がかかる。窓が出た後は、長く待たない。
         // キーがゲームに届いたまま、視界だけをふさぐことになる
-        until(Duration::from_secs(5), || screen.is_visible());
+        until(Duration::from_secs(5), || unsafe { IsWindowVisible(hwnd) }.as_bool());
+        focus();
         let front = || ours(unsafe { GetForegroundWindow() });
-        let ok = (0..3).any(|_| until(Duration::from_millis(150), front) || { screen.focus(); false });
+        let ok = (0..3).any(|_| until(Duration::from_millis(150), front) || { focus(); false });
         let ms = began.elapsed().as_millis();
         zanzo_pc::log("ui", &format!("opened in {ms}ms (waited {}ms for keys)", waited.as_millis()));
         ok
@@ -232,7 +219,7 @@ mod win {
     /// 録画の対象にしても意味がないもの。
     const SHELL: [&str; 5] = ["\\explorer.exe", "\\searchhost.exe", "\\zanzo.exe", "\\zanzo-ui.exe", "\\applicationframehost.exe"];
 
-    fn hide(screen: &AppHandle<State>, back: Option<HWND>) {
+    fn hide(back: Option<HWND>) {
         // 自分が前面にいるうちに渡す。隠してからだと、別の窓に渡ってしまう
         if let Some(g) = back.filter(|g| unsafe { IsWindow(Some(*g)) }.as_bool()) {
             let front = || unsafe { GetForegroundWindow() } == g;
@@ -244,24 +231,22 @@ mod win {
                 zanzo_pc::log("ui", "could not give the foreground back to the game");
             }
         }
-        screen.hide();
-        screen.update(|s, _| {
+        screen::order(screen::Order::Hide);
+        work::post(|s: &mut State| {
             s.release();
             s.shown = false;
         });
     }
 
     /// パネルを置く場所。その画面の中央。
-    fn panel(monitor: HMONITOR) -> OverlayPlacement {
-        let r = window::bounds(monitor).unwrap_or_default();
-        let (mut dpi, mut same) = (96, 96);
-        unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut same) }.ok();
-        let scale = dpi.max(96) as f32 / 96.0;
-        let (w, h) = ((r.right - r.left) as f32 / scale, (r.bottom - r.top) as f32 / scale);
+    fn panel(monitor: HMONITOR) -> RECT {
+        let r = window::bounds(monitor).unwrap_or(RECT { left: 0, top: 0, right: 1920, bottom: 1080 });
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
         // 横に狭い画面でも、はみ出さない
-        let unit = (h / 1000.0).min(w * 0.96 / PANEL.0);
-        let (width, height) = ((PANEL.0 * unit).round(), (PANEL.1 * unit).round());
-        OverlayPlacement::Rect { x: ((w - width) / 2.0).round(), y: ((h - height) / 2.0).round(), width, height }
+        let unit = (h as f32 / 1000.0).min(w as f32 * 0.96 / PANEL.0);
+        let (width, height) = ((PANEL.0 * unit).round() as i32, (PANEL.1 * unit).round() as i32);
+        let (left, top) = (r.left + (w - width) / 2, r.top + (h - height) / 2);
+        RECT { left, top, right: left + width, bottom: top + height }
     }
 
     /// フォルダーを選ぶ、Windows 標準の窓を出す。
@@ -304,19 +289,22 @@ mod win {
     }
 }
 
+/// Windows の外では、自動試験をするだけ。
 #[cfg(not(windows))]
-pub fn close(_: &mut crate::state::State, tx: &mut rune::Tx) {
-    tx.quit();
+mod other {
+    use anyhow::{Result, bail};
+    use std::path::{Path, PathBuf};
+    pub fn close() {}
+    pub fn wake() {}
+    pub fn trash(_: &[PathBuf]) -> Result<()> {
+        bail!("Windows only")
+    }
+    pub fn reveal(_: &Path) -> Result<()> {
+        bail!("Windows only")
+    }
+    pub fn pick_folder(_: &Path) -> Result<Option<PathBuf>> {
+        Ok(None)
+    }
 }
 #[cfg(not(windows))]
-pub fn trash(_: &[std::path::PathBuf]) -> anyhow::Result<()> {
-    anyhow::bail!("{}", tr("Windows only", "Windows でだけ使えます"))
-}
-#[cfg(not(windows))]
-pub fn reveal(_: &std::path::Path) -> anyhow::Result<()> {
-    anyhow::bail!("{}", tr("Windows only", "Windows でだけ使えます"))
-}
-#[cfg(not(windows))]
-pub fn pick_folder(_: &std::path::Path) -> anyhow::Result<Option<std::path::PathBuf>> {
-    Ok(None)
-}
+pub use other::*;

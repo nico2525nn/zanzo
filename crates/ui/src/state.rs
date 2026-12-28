@@ -1,36 +1,18 @@
-//! 画面の状態。Windows にも Rune の描画にも依存しない部分を先に置く。
+//! 画面の状態。描き方にも Windows にも依存しない。
 
-use rune::{ByteStream, Live, LiveText, MediaSource, MediaStream, Pixels, Player, TextEdit, Waker};
-use std::cell::Cell;
+use crate::player::Player;
+use crate::scene::{Picture, Scroll};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 use zanzo_core::clip::Clip;
 use zanzo_core::config::{Action, Config};
-use zanzo_core::media::{Media, ReadAt};
-use zanzo_core::mp4::Virtual;
+use zanzo_core::media::Media;
 use zanzo_core::protocol::Status;
 use zanzo_core::steam::Tally;
 use zanzo_core::ring::Format;
 use zanzo_core::{SECOND, Ticks, mp4, to_secs};
-
-/// 録画やクリップを、Rune の再生部品に渡す窓口。
-struct Stream(Arc<Virtual>);
-impl ByteStream for Stream {
-    fn len(&self) -> u64 {
-        self.0.size().unwrap_or(0)
-    }
-    fn mime(&self) -> &str {
-        "video/mp4"
-    }
-    fn ext(&self) -> &str {
-        "mp4"
-    }
-    fn read_at(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<usize> {
-        ReadAt::read_at(&*self.0, offset, dst)
-    }
-}
 
 /// 帯をドラッグしているもの。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -65,24 +47,6 @@ pub struct Sessions {
     pub newer: Option<u64>,
 }
 
-/// 再生中に動き続けるもの。画面を組み直さず、ここだけを描き直す。
-pub struct Moving {
-    /// 帯と全体バーの上の、今の位置。
-    pub strip: Live<[f32; 2]>,
-    pub whole: Live<[f32; 2]>,
-    pub clock: LiveText,
-    pub strip_w: f32,
-    pub whole_w: f32,
-}
-
-impl Default for Moving {
-    fn default() -> Self {
-        Self { strip: Live::new([OUT, 0.0]), whole: Live::new([OUT, 0.0]), clock: LiveText::new(""), strip_w: 0.0, whole_w: 0.0 }
-    }
-}
-/// 見えない所。
-const OUT: f32 = -9999.0;
-
 /// 開いている1本。
 pub struct Reel {
     pub sessions: Sessions,
@@ -92,7 +56,7 @@ pub struct Reel {
     pub marks: Vec<Ticks>,
     pub player: Player,
     /// 帯の絵。作っている間と、作れなかったものは `None`。
-    tiles: HashMap<Ticks, Option<Pixels>>,
+    tiles: HashMap<Ticks, Option<Picture>>,
     moved: f64,
     pub from: Ticks,
     pub to: Ticks,
@@ -128,9 +92,7 @@ const MIN_VIEW: Ticks = 4 * SECOND;
 pub const MIN_CUT: Ticks = SECOND / 5;
 
 fn play(media: &Media, voice: bool) -> anyhow::Result<Player> {
-    let player = Player::new(MediaSource::from(MediaStream::new(Arc::new(Stream(mp4::view(&media.clone().pick(voice))?)))));
-    player.set_muted(false);
-    Ok(player)
+    Player::new(mp4::view(&media.clone().pick(voice))?)
 }
 
 impl Reel {
@@ -147,13 +109,10 @@ impl Reel {
         Ok(r)
     }
     /// 自分の声を入れる・抜く。聞こえる音も、すぐ変える。
-    pub fn set_voice(&mut self, voice: bool, waker: Option<Waker>) -> anyhow::Result<()> {
+    pub fn set_voice(&mut self, voice: bool) -> anyhow::Result<()> {
         let (at, playing, muted) = (self.now(), self.player.is_playing(), self.player.muted());
         let player = play(&self.media, voice)?;
         player.set_muted(muted);
-        if let Some(w) = waker {
-            player.set_waker(w);
-        }
         (self.player, self.voice, self.scrub) = (player, voice, None);
         self.seek(at, true);
         if playing {
@@ -289,13 +248,13 @@ impl Reel {
         let first = (a - s).div_euclid(step);
         (first..).map(move |n| s + n * step).take_while(move |t| *t < b.min(e))
     }
-    pub fn tile(&self, t: Ticks) -> Option<&Pixels> {
+    pub fn tile(&self, t: Ticks) -> Option<&Picture> {
         self.tiles.get(&t)?.as_ref()
     }
     /// 足りない絵の時刻。動かしている間は、落ち着くまで待つ。待つなら残り秒数を返す。
     pub fn missing_tiles(&mut self, clock: f64) -> Result<Vec<Ticks>, f64> {
         // 先に見せるべき映像を待たせない
-        if self.tiles.is_empty() && (self.player.presented_time().is_none() || self.player.is_seeking()) {
+        if self.tiles.is_empty() && !self.player.is_shown() {
             return Ok(Vec::new());
         }
         let missing: Vec<Ticks> = self.tile_times().filter(|t| !self.tiles.contains_key(t)).collect();
@@ -316,25 +275,34 @@ impl Reel {
         self.tiles.extend(missing.iter().map(|t| (*t, None)));
         Ok(missing)
     }
-    pub fn set_tiles(&mut self, made: impl Iterator<Item = (Ticks, Option<Pixels>)>) {
+    pub fn set_tiles(&mut self, made: impl Iterator<Item = (Ticks, Option<Picture>)>) {
         for (t, p) in made {
             if let Some(slot) = self.tiles.get_mut(&t) {
                 *slot = p;
             }
         }
     }
-    /// 今の位置を、動く部分に伝える。
-    pub fn show_now(&self, m: &Moving) {
-        let now = self.now();
-        let x = self.place(now);
-        m.strip.set([if (0.0..=1.0).contains(&x) { x * m.strip_w } else { OUT }, 0.0]);
-        let (s, e) = self.span();
-        m.whole.set([((now - s) as f64 / (e - s).max(1) as f64) as f32 * m.whole_w, 0.0]);
-        m.clock.set(self.label(now, true));
+    /// 1コマ進める・戻す。
+    pub fn nudge(&mut self, forward: bool) {
+        self.player.pause();
+        // 見せる順に並んでいるとは限らない
+        let (now, slack) = (self.now(), SECOND / 1000);
+        let times = self.media.video.samples.iter().map(|s| s.pts);
+        let to = if forward {
+            times.filter(|t| *t > now + slack).min()
+        } else {
+            // 今のコマの始まりの、1つ前
+            let this = times.clone().filter(|t| *t <= now + slack).max();
+            times.filter(|t| this.is_some_and(|x| *t < x)).max()
+        };
+        if let Some(t) = to {
+            // ちょうど境目だと、丸めで前のコマになることがある
+            self.seek(t + slack, true);
+        }
     }
     /// 位置の線が1ピクセル動くのにかかる時間。これより細かく描き直しても見た目は変わらない。
-    pub fn frame_time(&self, m: &Moving) -> Duration {
-        let secs = to_secs(self.view.1 - self.view.0) / f64::from(m.strip_w.max(1.0));
+    pub fn frame_time(&self, width: f32) -> Duration {
+        let secs = to_secs(self.view.1 - self.view.0) / f64::from(width.max(1.0));
         Duration::from_secs_f64(secs.clamp(0.033, 0.1))
     }
     /// 録画は「今から何分何秒前」、クリップは始点からの時間で見せる。
@@ -411,14 +379,6 @@ fn recall() -> Option<HashMap<String, Kept>> {
     Some(std::fs::read_to_string(path).ok()?.lines().filter_map(line).collect())
 }
 
-#[allow(clippy::field_reassign_with_default)] // TextEdit は Drop を持つので、まとめて書けない
-pub fn edit(s: impl Into<String>) -> TextEdit {
-    let mut e = TextEdit::default();
-    e.text = s.into();
-    e.set_caret(e.text.len());
-    e
-}
-
 #[derive(Default)]
 pub struct Import {
     pub tally: Tally,
@@ -452,8 +412,10 @@ pub struct State {
     /// 開き直した回数。前に頼んだ読み込みが後から届いても、取り違えない。
     pub turn: u32,
     pub clips: Vec<Clip>,
+    /// 一覧を読んでいる途中。
+    pub listing: bool,
     /// 一覧の絵。作っている間と、作れなかったものは `None`。
-    pub covers: HashMap<String, Option<Pixels>>,
+    pub covers: HashMap<String, Option<Picture>>,
     pub making_covers: bool,
     pub visible: Range<usize>,
     pub status: Status,
@@ -475,26 +437,16 @@ pub struct State {
     pub import: Import,
     /// 開いているクリップを消すか、確かめている。
     pub doomed: bool,
-    pub naming: Option<TextEdit>,
+    /// 名前を変えている途中なら、始めの名前。書いている途中の字は、入力欄が持つ。
+    pub naming: Option<String>,
     /// どのキーの設定を待っているか。
     pub capturing: Option<Action>,
 
     /// 設定画面で変えている内容。
     pub draft: Config,
-    pub waker: Option<Waker>,
-    pub clock: f64,
-    pub seen: Seen,
-    pub moving: Moving,
-    /// 画面全体の拡大率。
-    pub zoom: Cell<f32>,
-}
-
-/// 前に描いたときの様子。変わったときだけ描き直す。
-#[derive(Default, PartialEq, Clone)]
-pub struct Seen {
-    pub playing: bool,
-    pub size: Option<(u32, u32)>,
-    pub error: Option<String>,
+    /// 一覧と設定の、送った位置。
+    pub library: Scroll,
+    pub settings: Scroll,
 }
 
 impl State {
@@ -507,6 +459,7 @@ impl State {
             reel: None,
             turn: 0,
             clips: Vec::new(),
+            listing: false,
             covers: HashMap::new(),
             making_covers: false,
             visible: 0..0,
@@ -524,11 +477,8 @@ impl State {
             doomed: false,
             naming: None,
             capturing: None,
-            waker: None,
-            clock: 0.0,
-            seen: Seen::default(),
-            moving: Moving::default(),
-            zoom: Cell::new(1.0),
+            library: Scroll::default(),
+            settings: Scroll::default(),
         }
     }
     /// 今の範囲を覚えておく。別のものを開く前に呼ぶ。
@@ -625,9 +575,6 @@ impl State {
             r.fit();
             r.seek(r.from, true);
         }
-        if let (Some(r), Some(w)) = (&self.reel, &self.waker) {
-            r.player.set_waker(w.clone());
-        }
     }
     /// 映像や絵の読み込みを手放す。閉じている間はメモリも GPU も使わない。
     pub fn release(&mut self) {
@@ -638,7 +585,8 @@ impl State {
         self.reel = None;
         self.clips = Vec::new();
         self.covers = HashMap::new();
-        crate::stills::forget();
+        self.library = Scroll::default();
+        self.settings = Scroll::default();
         self.doomed = false;
         self.naming = None;
         self.capturing = None;

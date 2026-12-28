@@ -1,196 +1,160 @@
 //! 画面。必要なときだけ起き、閉じてしばらくすると終わる。録画には関わらない。
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(not(windows), allow(dead_code))]
 
+#[cfg(windows)]
+mod access;
+#[cfg(windows)]
+mod gpu;
+mod keys;
 mod pc;
+mod player;
+mod scene;
+#[cfg(all(windows, feature = "snap"))]
+mod snap;
 mod state;
 mod stills;
 mod view;
+#[cfg(windows)]
+mod window;
 mod work;
 
-use rune::{Key, KeyEvent, Tx, Waker};
-use state::{Origin, Page, Seen, State};
-use std::time::Duration;
+use keys::{Key, Press};
+use state::{Origin, Page, State};
 use zanzo_core::SECOND;
 
-fn state() -> State {
-    let mut s = State::new(Default::default());
-    s.configure(zanzo_pc::paths::config());
-    s
-}
-
-/// 日本語の書体。一番そろっているものから。言葉の途中で書体が変わらないよう、かなと漢字で同じにする。
-#[cfg(windows)]
-const JAPANESE: &str = "'Noto Sans JP', 'Yu Gothic UI', Meiryo";
-
-fn setup(s: &mut State, waker: Waker) {
-    s.waker = Some(waker);
-}
-
-fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
-    s.clock = clock;
-    let mut changed = work::collect(s, tx);
+/// 時間が来たことを行い、次に起きるまでの秒数を返す。
+fn poll(s: &mut State, clock: f64) -> f64 {
+    let mut wait = f64::INFINITY;
     if let Some(n) = &mut s.note {
         let until = *n.until.get_or_insert(clock + n.hold);
         if clock >= until {
             s.note = None;
-            changed = true;
         } else {
-            tx.wake_after(Duration::from_secs_f64(until - clock));
+            wait = until - clock;
         }
     }
-    work::covers(s);
-    if let Some(wait) = work::tiles(s, clock) {
-        tx.wake_after(Duration::from_secs_f64(wait));
+    if let Some(t) = work::tiles(s, clock) {
+        wait = wait.min(t);
     }
-    let mut now = Seen::default();
-    if let (Page::Edit, Some(r)) = (s.page, &mut s.reel) {
+    if let Some(r) = &mut s.reel {
+        r.player.tick();
         if r.player.is_playing() {
             let left = r.stop_at_end();
-            tx.wake_after(r.frame_time(&s.moving).min(left));
-        } else if r.player.is_seeking() {
-            tx.wake_after(Duration::from_millis(33));
-        }
-        r.show_now(&s.moving);
-        now.playing = r.player.is_playing();
-        now.size = r.player.natural_size();
-        if let rune::PlayerState::Failed(e) = r.player.state() {
-            now.error = Some(e.to_string());
+            wait = wait.min(r.frame_time(view::film_width(r)).min(left).as_secs_f64());
         }
     }
-    if now != s.seen {
-        s.seen = now;
-        changed = true;
-    }
-    changed
+    wait
 }
 
-fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.capturing.is_some() {
-        work::capture(s, e);
-        return true;
-    }
-    if e.key == Key::Escape {
-        if s.naming.take().is_none() && !std::mem::take(&mut s.doomed) {
-            pc::close(s, tx);
+fn on_key(s: &mut State, p: &Press) {
+    if p.key == Key::Escape {
+        if !std::mem::take(&mut s.doomed) {
+            pc::close();
         }
-        return true;
+        return;
     }
-    if work::game_key(s, e) {
-        return true;
+    // 押しっぱなしで続けてよいのは、動かすキーだけ
+    let moves = matches!(p.key, Key::Left | Key::Right | Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Char(',' | '.'));
+    if p.again && !moves || work::game_key(s, p) {
+        return;
     }
-    if e.is_command('c') {
-        // 名前の入力中は、文字のコピーに譲る
-        if s.page != Page::Edit || s.naming.is_some() {
-            return false;
+    if (p.key, p.ctrl, p.alt) == (Key::Char('c'), true, false) {
+        if s.page == Page::Edit {
+            work::copy(s);
         }
-        work::copy(s);
-        return true;
+        return;
     }
-    if let Key::Text(t) = &e.key {
-        match t.to_ascii_lowercase().as_str() {
-            "1" => work::replay(s),
-            "2" | "l" => work::library(s),
-            "3" => s.go(Page::Settings),
-            k if s.page == Page::Edit => return edit_text(s, k),
-            _ => return false,
-        }
-        return true;
+    match p.plain() {
+        Some('1') => return work::replay(s),
+        Some('2' | 'l') => return work::library(s),
+        Some('3') => return s.go(Page::Settings),
+        _ => {}
     }
     if s.page != Page::Edit {
-        return false;
+        let list = if s.page == Page::Settings { &mut s.settings } else { &mut s.library };
+        let page = list.seen * 0.9;
+        return match p.key {
+            Key::Up => list.by(-90.0),
+            Key::Down => list.by(90.0),
+            Key::PageUp => list.by(-page),
+            Key::PageDown => list.by(page),
+            Key::Home => list.by(f32::MIN / 2.0),
+            Key::End => list.by(f32::MAX / 2.0),
+            _ => {}
+        };
     }
-    if e.key == Key::Enter {
-        work::save(s, e.mods.shift);
-        return true;
+    if let Some(c) = p.plain() {
+        return edit(s, c);
     }
-    let Some(r) = &mut s.reel else { return false };
-    let step = if e.mods.shift { 5 * SECOND } else { SECOND };
-    match e.key {
+    if p.key == Key::Enter {
+        return work::save(s, p.shift);
+    }
+    let Some(r) = &mut s.reel else { return };
+    let step = if p.shift { 5 * SECOND } else { SECOND };
+    match p.key {
         Key::Left => r.seek(r.now() - step, true),
         Key::Right => r.seek(r.now() + step, true),
         Key::Home => r.seek(r.from, true),
         Key::End => r.seek(r.to, true),
-        _ => return false,
+        _ => {}
     }
-    true
 }
 
-fn edit_text(s: &mut State, key: &str) -> bool {
-    if key == "r" && s.reel.as_ref().is_none_or(|r| matches!(r.origin, Origin::Live)) {
-        work::live(s);
-        return true;
+fn edit(s: &mut State, key: char) {
+    if key == 'r' && s.reel.as_ref().is_none_or(|r| matches!(r.origin, Origin::Live)) {
+        return work::live(s);
     }
-    let Some(r) = &mut s.reel else { return false };
+    let Some(r) = &mut s.reel else { return };
     match key {
-        " " | "\u{3000}" => r.toggle(),
-        "p" => r.play_cut(),
-        "m" => r.player.set_muted(!r.player.muted()),
-        "v" => work::toggle_voice(s),
-        "i" => r.set_from(r.now()),
-        "o" => r.set_to(r.now()),
-        "," | "." => {
-            r.player.pause();
-            r.scrub = None;
-            r.player.step(if key == "," { -1 } else { 1 });
-        }
-        "f" => r.fit(),
-        _ => return false,
+        ' ' => r.toggle(),
+        'p' => r.play_cut(),
+        'm' => r.player.set_muted(!r.player.muted()),
+        'v' => work::toggle_voice(s),
+        'i' => r.set_from(r.now()),
+        'o' => r.set_to(r.now()),
+        ',' | '.' => r.nudge(key == '.'),
+        'f' => r.fit(),
+        _ => {}
     }
-    true
 }
 
 #[cfg(windows)]
 fn main() {
-    use rune::{App, AppSpec, WindowOptions};
+    use std::time::Duration;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoIncrementMTAUsage, CoInitializeEx};
+    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).ok();
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok();
+        // 裏の仕事をするスレッドは、何もしなくても部品を使える
+        CoIncrementMTAUsage().ok();
+    }
+    #[cfg(feature = "snap")]
+    if snap::asked() {
+        return;
+    }
     if !pc::only_one() {
         return;
     }
+    // 装置を作るのが一番かかる。窓や設定の用意と、同時に進める
+    std::thread::spawn(|| drop(gpu::shared()));
     let game = std::env::args().find_map(|a| a.strip_prefix("--game=")?.parse().ok());
-    let state = state();
-    let idle = Duration::from_secs(state.config.overlay.idle_seconds.into());
-    // 不透明な普通の窓にする。再生中の動画を GPU の専用の面へ直接出せて、開くのも速い
-    // （半透明にすると、最初に開くまでが 0.1秒 から 0.5秒 になった）
-    let options = WindowOptions::default()
-        .borderless(true)
-        .always_on_top(true)
-        .windows(|w| w.tool_window(true).exclude_from_capture(std::env::var_os("ZANZO_SHOW_IN_CAPTURE").is_none()));
-    let spec = AppSpec { setup: Some(setup), poll: Some(poll), on_key: Some(on_key), ..AppSpec::new("Zanzo", (1280.0, 720.0), self::state, view::view) };
-    let app = App::new(spec).init(move || state).on_window(pc::round).script_fallbacks([*b"Hira", *b"Kana", *b"Hani"].map(|script| (script, JAPANESE))).window_options(options).windowless().keep_running().release_gpu_when_closed();
-    pc::control(app.handle(), game, idle);
-    app.run();
+    let mut s = State::new(Default::default());
+    s.configure(zanzo_pc::paths::config());
+    let idle = Duration::from_secs(s.config.overlay.idle_seconds.into());
+    let r = window::create().and_then(|w| {
+        pc::control(game, idle);
+        window::run(w, s)
+    });
+    if let Err(e) = r {
+        zanzo_pc::log("ui", &format!("{e:#}"));
+    }
+    std::process::exit(0);
 }
 
-/// 開発用。普通の窓で開くか、`--snap 画像.png --scene library` で画像にする。
 #[cfg(not(windows))]
 fn main() {
-    fn settle(s: &mut State) {
-        // 画像にするときは、裏の仕事が終わるのを待つ
-        std::thread::sleep(Duration::from_millis(1500));
-        let _ = s;
-    }
-    rune::run(rune::AppSpec {
-        setup: Some(setup),
-        poll: Some(poll),
-        on_key: Some(on_key),
-        scenes: &[
-            ("edit", |s| {
-                work::live(s);
-                settle(s);
-            }),
-            ("library", |s| {
-                work::library(s);
-                settle(s);
-            }),
-            ("settings", |s| s.page = Page::Settings),
-            ("clip", |s| {
-                s.clips = zanzo_pc::paths::shelf(&s.config).and_then(|x| zanzo_core::clip::list(&x)).unwrap_or_default();
-                if let Some(c) = s.clips.first().cloned() {
-                    work::open_clip(s, c);
-                }
-                settle(s);
-            }),
-        ],
-        ..rune::AppSpec::new("Zanzo", view::PANEL, state, view::view)
-    });
+    println!("Windows only");
 }

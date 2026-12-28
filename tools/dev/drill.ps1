@@ -1,0 +1,17 @@
+# 窓も音も出さずに、本物の再生と操作を確かめる（crates/ui/src/snap.rs の drill）。画面の画像も作る。
+$d="$env:USERPROFILE\zanzo-dev"; $env:ZANZO_HOME="$d\drill"; $env:ZANZO_PIPE='drill'; $env:RUST_BACKTRACE='1'; $o="$d\out"
+Remove-Item $o,"$d\drill" -Recurse -Force -EA 0; mkdir $o,"$d\drill" | Out-Null
+if(Get-Process r5apex* -EA 0){ 'ゲーム中なので中止'; exit }
+"language = `"en`"`nkeep_minutes = 15`nlast_seconds = 30" | Set-Content "$d\drill\config.toml"
+& "$d\fill.exe" "$d\src.mp4" "$d\drill\buffer" 900
+"録画 MB: {0:N0}" -f ((Get-ChildItem "$d\drill\buffer" | Measure-Object Length -Sum).Sum/1MB)
+$u=Start-Process "$d\snap.exe" -ArgumentList "--snap $o\drill.txt --scene drill --scale 1.5" -PassThru
+$w=[Diagnostics.Stopwatch]::StartNew(); while(!(Test-Path "$o\drill.txt") -and !$u.HasExited -and $w.Elapsed.TotalSeconds -lt 90){ Start-Sleep -Milliseconds 100 }
+function Load($n,$s){ if($u.HasExited){ "${n}: 終わっている ($($u.ExitCode))"; return }; $u.Refresh(); $c=$u.TotalProcessorTime; $t=[Diagnostics.Stopwatch]::StartNew(); Start-Sleep $s; $u.Refresh(); "{0}: private {1:N0} MB, working {2:N0} MB, CPU {3:N1}%/1コア" -f $n,($u.PrivateMemorySize64/1MB),($u.WorkingSet64/1MB),(100*($u.TotalProcessorTime-$c).TotalMilliseconds/$t.ElapsedMilliseconds) }
+Start-Sleep 1; Load '再生中' 5; Start-Sleep 3; Load '止めた後' 2
+if(!$u.WaitForExit(15000)){ '終わらない'; $u.Kill() }
+Get-Content "$o\drill.txt" -EA 0
+& "$d\snap.exe" --snap "$o\seed" --scene seed | Out-Null
+foreach($s in 'edit','library','settings','clip','note'){ Start-Process "$d\snap.exe" -ArgumentList "--snap $o\$s.bmp --scene $s --scale 1.5" -Wait }
+Get-Content "$d\drill\*.log" -Encoding UTF8 -EA 0; Get-Content "$o\*.bmp.txt" -Encoding UTF8 -EA 0
+Remove-Item "$d\drill" -Recurse -Force

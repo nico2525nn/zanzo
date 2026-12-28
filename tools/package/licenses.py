@@ -30,6 +30,7 @@ for i in sorted(seen, key=lambda i: by[i]['name']):
     if not found: missing.append(label)
     for f in found:
         if f.exists(): texts.setdefault(f.read_text(errors='replace').strip(), []).append(label)
+texts.setdefault(pathlib.Path('crates/ui/fonts/LICENSE-Inter.txt').read_text().strip(), []).append('Inter (OFL-1.1, reduced to the glyphs in use)')
 print('Zanzo is MIT licensed (LICENSE.txt). It includes the work of the projects below.\n')
 for t, who in sorted(texts.items(), key=lambda x: -len(x[1])):
     print('=' * 78 + '\n' + '\n'.join(dict.fromkeys(who)) + '\n' + '-' * 78 + '\n' + t + '\n')

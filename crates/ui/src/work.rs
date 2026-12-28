@@ -2,7 +2,7 @@
 
 use crate::{pc, stills};
 use crate::state::{Busy, Origin, Page, Reel, Saved, Sessions, State, Tone};
-use rune::{Key, KeyEvent, Tx};
+use crate::keys::{Key, Press};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -13,7 +13,7 @@ use zanzo_core::lang::tr;
 use zanzo_core::{SECOND, Ticks, ring, tf};
 use zanzo_pc::{games, link, paths, share};
 
-type Done = Box<dyn FnOnce(&mut State, &mut Tx) + Send>;
+type Done = Box<dyn FnOnce(&mut State) + Send>;
 /// 裏で動いている仕事の数。0になるまで、プロセスを終わらせない。
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 pub fn active() -> bool {
@@ -21,39 +21,32 @@ pub fn active() -> bool {
 }
 static DONE: Mutex<Vec<Done>> = Mutex::new(Vec::new());
 
-fn spawn<R: Send + 'static>(s: &State, work: impl FnOnce() -> R + Send + 'static, done: impl FnOnce(&mut State, R, &mut Tx) + Send + 'static) {
+fn spawn<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static, done: impl FnOnce(&mut State, R) + Send + 'static) {
     struct Count;
     impl Drop for Count {
         fn drop(&mut self) {
             ACTIVE.fetch_sub(1, Relaxed);
         }
     }
-    let waker = s.waker.clone();
     ACTIVE.fetch_add(1, Relaxed);
     let count = Count;
-    let _job = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let _count = count;
         let r = work();
-        post(&waker, move |s, tx| done(s, r, tx));
+        post(move |s| done(s, r));
     });
-    // 開発機で画像にするときは時間が早回しなので、終わるまで待つ
-    #[cfg(not(windows))]
-    _job.join().ok();
 }
 
-fn post(waker: &Option<rune::Waker>, f: impl FnOnce(&mut State, &mut Tx) + Send + 'static) {
+/// 画面のスレッドで行うことを頼む。
+pub fn post(f: impl FnOnce(&mut State) + Send + 'static) {
     DONE.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
-    if let Some(w) = waker {
-        w();
-    }
+    pc::wake();
 }
 
 /// 終わった仕事の結果を受け取る。
-pub fn collect(s: &mut State, tx: &mut Tx) -> bool {
+pub fn collect(s: &mut State) {
     let done = std::mem::take(&mut *DONE.lock().unwrap_or_else(|e| e.into_inner()));
-    let any = !done.is_empty();
-    done.into_iter().for_each(|f| f(s, tx));
-    any
+    done.into_iter().for_each(|f| f(s));
 }
 
 fn seconds(n: u32) -> Ticks {
@@ -65,7 +58,7 @@ fn load(s: &mut State, work: impl FnOnce() -> anyhow::Result<Option<Reel>> + Sen
     s.turn += 1;
     let turn = s.turn;
     s.busy = Some(Busy::Load);
-    spawn(s, work, move |s, r, _| {
+    spawn(work, move |s, r| {
         if s.turn == turn {
             s.open(r);
         }
@@ -76,7 +69,7 @@ fn load(s: &mut State, work: impl FnOnce() -> anyhow::Result<Option<Reel>> + Sen
 pub fn replay(s: &mut State) {
     if s.reel.as_ref().is_some_and(|r| matches!(r.origin, Origin::Live)) {
         s.go(Page::Edit);
-        status(s);
+        status();
     } else {
         live(s);
     }
@@ -85,7 +78,7 @@ pub fn replay(s: &mut State) {
 /// 今の（または最後の）録画を開く。
 pub fn live(s: &mut State) {
     record(s, None);
-    status(s);
+    status();
 }
 
 /// 残っている録画のうちの1つを開く。
@@ -108,13 +101,13 @@ pub fn record(s: &mut State, session: Option<u64>) {
     });
 }
 
-pub fn status(s: &State) {
-    spawn(s, || link::ask(&Request::Status), |s, r, _| {
+pub fn status() {
+    spawn(|| link::ask(&Request::Status), |s, r| {
         s.status = match r {
             Ok(Event::Status(x)) => x,
             Ok(_) => return,
             // 説明用の画像を作るとき
-            Err(_) if cfg!(not(windows)) => return,
+            Err(_) if cfg!(feature = "snap") => return,
             Err(e) => {
                 zanzo_pc::log("ui", &format!("{e:#}"));
                 zanzo_core::protocol::Status { trouble: Some(tr("Zanzo isn't recording. Start it again.", "録画が止まっています。Zanzo を起動し直してください。").into()), ..Default::default() }
@@ -178,7 +171,7 @@ pub fn save(s: &mut State, as_new: bool) {
         link::ask(&Request::Report { ok: r.is_ok() }).ok();
         r
     };
-    spawn(s, work, move |s, r, _| {
+    spawn(work, move |s, r| {
         s.busy = None;
         match r {
             Ok(c) => {
@@ -243,7 +236,7 @@ fn copy_made(s: &mut State, make: impl FnOnce() -> anyhow::Result<std::path::Pat
         link::ask(&Request::Report { ok: r.is_ok() }).ok();
         r
     };
-    spawn(s, work, move |s, r, _| {
+    spawn(work, move |s, r| {
         s.copying = false;
         match r {
             Ok(size) => {
@@ -257,11 +250,10 @@ fn copy_made(s: &mut State, make: impl FnOnce() -> anyhow::Result<std::path::Pat
 
 /// 自分の声を入れる・抜く。
 pub fn toggle_voice(s: &mut State) {
-    let waker = s.waker.clone();
     let Some(r) = s.reel.as_mut().filter(|r| r.has_voice() && s.busy.is_none()) else { return };
     let only_voice = !r.changed();
     let voice = !r.voice;
-    if let Err(e) = r.set_voice(voice, waker) {
+    if let Err(e) = r.set_voice(voice) {
         return s.say(format!("{e:#}"), Tone::Bad);
     }
     match r.origin {
@@ -283,14 +275,20 @@ pub fn library(s: &mut State) {
         return;
     }
     let c = s.config.clone();
-    spawn(s, move || clip::list(&paths::shelf(&c)?), |s, r, _| match r {
-        Ok(v) => s.clips = v,
-        Err(e) => s.say(format!("{e:#}"), Tone::Bad),
+    s.listing = true;
+    spawn(move || clip::list(&paths::shelf(&c)?), |s, r| {
+        s.listing = false;
+        match r {
+            // 閉じた後に届いたら、もう要らない
+            Ok(v) if s.page == Page::Library => s.clips = v,
+            Ok(_) => {}
+            Err(e) => s.say(format!("{e:#}"), Tone::Bad),
+        }
     });
     if !s.import.scanned && !s.import.running {
         s.import.scanned = true;
         let c = s.config.clone();
-        spawn(s, move || zanzo_pc::steam(&c, false, None, |_| true), |s, r, _| s.import.tally = r.unwrap_or_default());
+        spawn(move || zanzo_pc::steam(&c, false, None, |_| true), |s, r| s.import.tally = r.unwrap_or_default());
     }
 }
 
@@ -298,7 +296,7 @@ pub fn delete(s: &mut State) {
     s.doomed = false;
     let Some(c) = s.saved().cloned() else { return };
     let id = c.id.clone();
-    spawn(s, move || pc::trash(&c.files()), move |s, r, _| match r {
+    spawn(move || pc::trash(&c.files()), move |s, r| match r {
         Ok(()) if s.saved().is_some_and(|c| c.id == id) => {
             s.reel = None;
             if s.page == Page::Edit {
@@ -310,9 +308,10 @@ pub fn delete(s: &mut State) {
     });
 }
 
-pub fn rename(s: &mut State) {
-    let (Some(name), Some(mut c)) = (s.naming.take(), s.saved().cloned()) else { return };
-    spawn(s, move || c.rename(&name.text).map(|()| c), |s, r, _| match r {
+pub fn rename(s: &mut State, name: String) {
+    s.naming = None;
+    let Some(mut c) = s.saved().filter(|c| c.info.name != name).cloned() else { return };
+    spawn(move || c.rename(&name).map(|()| c), |s, r| match r {
         // 開いているファイルは、名前が変わってもそのまま読める。開き直さない
         Ok(c) => {
             if let Some(Origin::Saved(o)) = s.reel.as_mut().map(|r| &mut r.origin).filter(|o| matches!(o, Origin::Saved(x) if x.id == c.id)) {
@@ -338,7 +337,7 @@ pub fn tiles(s: &mut State, clock: f64) -> Option<f64> {
         let made = stills::make(&media, &at, 200);
         (times, made)
     };
-    spawn(s, work, move |s, (times, made), _| {
+    spawn(work, move |s, (times, made)| {
         if let Some(r) = s.reel.as_mut().filter(|_| s.turn == turn) {
             r.set_tiles(times.into_iter().zip(made));
         }
@@ -360,7 +359,7 @@ pub fn covers(s: &mut State) {
         };
         clips.iter().map(|c| (c.id.clone(), one(c))).collect::<Vec<_>>()
     };
-    spawn(s, work, |s, made, _| {
+    spawn(work, |s, made| {
         s.making_covers = false;
         for (id, p) in made {
             if let Some(slot) = s.covers.get_mut(&id) {
@@ -375,17 +374,16 @@ pub fn import(s: &mut State) {
         return;
     }
     s.import.running = true;
-    let (c, waker) = (s.config.clone(), s.waker.clone());
+    let c = s.config.clone();
     spawn(
-        s,
         move || {
             zanzo_pc::steam(&c, true, None, |t| {
                 let t = t.clone();
-                post(&waker, move |s, _| s.import.tally = t);
+                post(move |s| s.import.tally = t);
                 true
             })
         },
-        |s, r, _| {
+        |s, r| {
             s.import.running = false;
             match r {
                 Ok(t) => {
@@ -454,36 +452,12 @@ pub fn begin_capture(s: &mut State, a: Action) {
     s.capturing = Some(a);
     RELEASED.store(true, Relaxed);
     // 今使っているキーは録画側が先に受け取ってしまうので、手放してもらう
-    spawn(s, || link::ask(&Request::ReleaseKeys), |_, _, _| {});
-}
-
-/// ショートカットに使える文字。設定に書く形にそろえる。
-fn symbol(c: char) -> Option<char> {
-    match c {
-        c if c.is_ascii_alphanumeric() => Some(c.to_ascii_uppercase()),
-        // 日本語配列では、同じ場所に「^」がある
-        '=' | '^' => Some('='),
-        '-' | ',' | '.' => Some(c),
-        _ => None,
-    }
-}
-
-/// 押されたキーの、設定での書き方。使えないキーなら `None`。
-fn written(e: &KeyEvent) -> Option<String> {
-    let name = match &e.key {
-        Key::Function(n) => format!("F{n}"),
-        Key::Command(c) => symbol(*c)?.to_string(),
-        Key::Text(t) => t.chars().next().filter(|_| t.chars().count() == 1).and_then(symbol)?.to_string(),
-        _ => return None,
-    };
-    let m = &e.mods;
-    let held = [(m.ctrl, "Ctrl+"), (m.alt, "Alt+"), (m.shift, "Shift+"), (m.logo, "Win+")];
-    Some(held.into_iter().filter(|h| h.0).map(|h| h.1).collect::<String>() + &name)
+    spawn(|| link::ask(&Request::ReleaseKeys), |_, _| {});
 }
 
 /// ゲーム中のキーを、画面を開いたままでも同じ意味で使えるようにする。
-pub fn game_key(s: &mut State, e: &KeyEvent) -> bool {
-    let Some(k) = written(e) else { return false };
+pub fn game_key(s: &mut State, e: &Press) -> bool {
+    let Some(k) = e.written() else { return false };
     let is = |set: &str| set.eq_ignore_ascii_case(&k);
     if s.page == Page::Edit && is(&s.config.keys.save_last) {
         save(s, false);
@@ -496,7 +470,7 @@ pub fn game_key(s: &mut State, e: &KeyEvent) -> bool {
 }
 
 /// 押されたキーを、ショートカットにする。
-pub fn capture(s: &mut State, e: &KeyEvent) {
+pub fn capture(s: &mut State, e: &Press) {
     let Some(action) = s.capturing else { return };
     let words = match &e.key {
         Key::Escape => {
@@ -506,9 +480,9 @@ pub fn capture(s: &mut State, e: &KeyEvent) {
         // 画面を開くキーだけは、なしにできない
         Key::Backspace if action != Action::Open => String::new(),
         _ => {
-            let Some(words) = written(e) else { return };
+            let Some(words) = e.written() else { return };
             // 文字だけのキーを取ると、ゲームでもチャットでも使えなくなる
-            let bare = !matches!(e.key, Key::Function(_)) && !(e.mods.ctrl || e.mods.alt || e.mods.logo);
+            let bare = !matches!(e.key, Key::Function(_)) && !(e.ctrl || e.alt || e.win);
             if bare {
                 return s.say(tr("Add Ctrl, Alt or Win", "Ctrl・Alt・Win のどれかと組み合わせてください"), Tone::Bad);
             }
@@ -559,7 +533,7 @@ fn settle(s: &mut State, c: Config) {
         *accepted = Some(c);
         Ok(())
     };
-    spawn(s, work, move |s, r, _| {
+    spawn(work, move |s, r| {
         let Err((e, old)) = r else { return };
         s.say(format!("{e:#}"), Tone::Bad);
         if LATEST.load(Relaxed) == n {
@@ -573,7 +547,7 @@ fn settle(s: &mut State, c: Config) {
 /// 保存先を選んでもらう。
 pub fn pick_folder(s: &mut State) {
     let now = s.config.clips.clone();
-    spawn(s, move || pc::pick_folder(&now), |s, r, _| match r {
+    spawn(move || pc::pick_folder(&now), |s, r| match r {
         Ok(Some(p)) => {
             s.draft.clips = p;
             apply(s);

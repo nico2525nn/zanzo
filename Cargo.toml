@@ -11,7 +11,6 @@ rust-version = "1.99"
 [workspace.dependencies]
 zanzo-core = { path = "crates/core" }
 zanzo-pc = { path = "crates/pc" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "c515e57f1d30972cfb80c4f227b2bd9bc26db81d", default-features = false }
 
 [profile.release]
 opt-level = 3
