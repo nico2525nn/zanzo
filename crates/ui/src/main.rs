@@ -57,6 +57,10 @@ fn on_key(s: &mut State, p: &Press) {
         }
         return;
     }
+    // 「消しますか？」と聞いている間に、Enter で保存が動くようなことがないようにする
+    if s.confirming_delete {
+        return;
+    }
     // 押しっぱなしで続けてよいのは、動かすキーだけ
     let moves = matches!(p.key, Key::Left | Key::Right | Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Char(',' | '.'));
     if p.again && !moves || work::game_key(s, p) {

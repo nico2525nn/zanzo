@@ -257,19 +257,35 @@ impl Clip {
     }
     /// 鍵を取った後で、他で変えられていないかを読み直す。
     fn refresh(&mut self) -> Result<()> {
-        let db = self.shelf.db(false)?;
-        let found = db.rows(&format!("{LOAD} WHERE id = ?"), &[Value::Text(&self.id)], |r| Self::read(&self.shelf, r))?;
-        self.info = found.into_iter().next().context(tr("Clip not found", "クリップが見つかりません"))?.info;
+        self.info = self.recorded()?;
         self.settle()
     }
 
-    /// 今の内容を読み直したもの。切り直しや改名の途中なら、終わるのを待つ。
+    /// 今の内容を読み直して、中身と一緒に返す。
     ///
     /// 一覧にあるものは、並べた時点の内容。そのまま開くと、入れ替わった動画を古い範囲で読んでしまう。
-    pub fn latest(mut self) -> Result<Clip> {
+    pub fn open(mut self) -> Result<(Clip, Media)> {
+        // 別のクリップの保存を待たずに済むよう、まず鍵なしで読む。前後で記録が同じなら、その間に入れ替わってはいない
+        let mut quick = || -> Result<Option<Media>> {
+            self.info = self.recorded()?;
+            if self.info.pending.is_some() {
+                return Ok(None);
+            }
+            let m = self.media()?;
+            Ok((self.recorded()? == self.info).then_some(m))
+        };
+        if let Ok(Some(m)) = quick() {
+            return Ok((self, m));
+        }
         let _lock = self.shelf.lock()?;
         self.refresh()?;
-        Ok(self)
+        let m = self.media()?;
+        Ok((self, m))
+    }
+    /// 一覧に書いてある、今の内容。
+    fn recorded(&self) -> Result<Info> {
+        let found = self.shelf.db(false)?.rows(&format!("{LOAD} WHERE id = ?"), &[Value::Text(&self.id)], |r| Self::read(&self.shelf, r))?;
+        Ok(found.into_iter().next().context(tr("Clip not found", "クリップが見つかりません"))?.info)
     }
 
     /// このクリップが使っている容量（余白を含む）。

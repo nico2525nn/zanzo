@@ -141,8 +141,8 @@ pub fn open_clip(s: &mut State, c: Clip) {
     close_reel(s);
     s.opening_clip = true;
     load(s, move || {
-        let r = c.latest().and_then(|c| {
-            let (m, f, marks) = (c.media()?, c.info.format.clone(), c.info.marks.clone());
+        let r = c.open().and_then(|(c, m)| {
+            let (f, marks) = (c.info.format.clone(), c.info.marks.clone());
             Reel::new(Origin::Saved(c), m, f, marks, 0, true).map(Some)
         });
         if r.is_err() {
@@ -241,12 +241,12 @@ pub fn copy(s: &mut State) {
 pub fn copy_clip(s: &mut State, clip: Clip) {
     let c = s.config.clone();
     copy_made(s, move || {
-        let clip = clip.latest()?;
+        let (clip, media) = clip.open()?;
         // 上限に収まっているなら、そのファイル自体を渡す
         if c.copy_mb == 0 || clip.info.shown_bytes() <= u64::from(c.copy_mb) * 1_000_000 {
             return Ok(clip.path());
         }
-        share::make(&c, &clip.media()?, (clip.from(), clip.to()), clip.voice(), &clip.info.name)
+        share::make(&c, &media, (clip.from(), clip.to()), clip.voice(), &clip.info.name)
     });
 }
 fn copy_made(s: &mut State, make: impl FnOnce() -> anyhow::Result<std::path::PathBuf> + Send + 'static) {
@@ -350,9 +350,12 @@ pub fn delete(s: &mut State) {
             s.reel = None;
             if s.page == Page::Edit {
                 library(s);
+            } else {
+                // 移し終わる前に、一覧を開いていた
+                relist(s);
             }
         }
-        Ok(()) => {}
+        Ok(()) => relist(s),
         Err(e) => s.say(format!("{e:#}"), Tone::Bad),
     });
 }

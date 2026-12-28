@@ -15,11 +15,11 @@ scp $Q target/snap.exe target/src.mp4 target/drill.ps1 target/x86_64-pc-windows-
 printf 'CreateObject("WScript.Shell").Run "powershell -NoProfile -ExecutionPolicy Bypass -File %%USERPROFILE%%\\%s\\drill.ps1", 0' $D > target/drill.vbs
 scp $Q target/drill.vbs $H:$D/; rm target/drill.vbs
 ssh $Q $H "del /q $D\\out\\done & schtasks /create /f /it /tn ZanzoDrill /sc once /st 00:00 /tr \"wscript %USERPROFILE%\\$D\\drill.vbs\" & schtasks /run /tn ZanzoDrill" >/dev/null 2>&1
-i=0; until ssh $Q $H "if exist $D\\out\\done echo y" | grep -q y; do sleep 2; i=$((i+1)); [ $i -lt 90 ] || { echo 時間切れ; break; }; done
+i=0; until ssh $Q $H "if exist $D\\out\\done echo y" | grep -q y; do sleep 2; i=$((i+1)); [ $i -lt 90 ] || { echo 時間切れ; late=1; break; }; done
 ssh $Q $H "schtasks /delete /f /tn ZanzoDrill" >/dev/null 2>&1
 rm -rf target/drill target/drill.ps1 target/snap.exe target/src.mp4; mkdir target/drill
 ssh $Q $H "cd $D && tar -cf - out" | tar -xf - -C target/drill --strip-components 1
 sed 's/^\xef\xbb\xbf//' target/drill/log.txt
 for f in target/drill/*.bmp; do ffmpeg -nostdin -v error -y -i "$f" "${f%.bmp}.png" && rm "$f"; done
 ssh $Q $H "rd /s /q $D" >/dev/null 2>&1 || true
-! grep -q 不合格 target/drill/log.txt
+[ -z "$late" ] && ! grep -q 不合格 target/drill/log.txt

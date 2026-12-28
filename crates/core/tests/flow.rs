@@ -269,6 +269,14 @@ fn a_clip_can_shrink_and_grow_again_without_losing_or_doubling_data() {
     assert_eq!(frames(&copy.path()).len(), 120);
     c.rename("新しい名前").unwrap();
     c.recut(EPOCH + secs(4.0), EPOCH + secs(6.0), false).unwrap();
+    // 並べた時点の古い内容からでも、今の中身が開く。他の保存の途中でも待たない
+    let stale = clip::list(&shelf(&root)).unwrap().into_iter().find(|x| x.id == c.id).unwrap();
+    c.recut(EPOCH + secs(5.0), EPOCH + secs(6.0), false).unwrap();
+    let busy = fs::File::open(root.join(".zanzo/clips.lock")).unwrap();
+    busy.lock().unwrap();
+    let (now, media) = stale.open().unwrap();
+    drop(busy);
+    assert_eq!((now.from(), media.video.samples.len()), (c.from(), c.media().unwrap().video.samples.len()));
     // 大文字と小文字だけの違いでも、変えられる
     c.rename("Name").unwrap();
     c.rename("name").unwrap();

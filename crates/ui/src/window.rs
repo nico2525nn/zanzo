@@ -658,13 +658,13 @@ pub fn run(hwnd: HWND, mut s: State) -> Result<()> {
     };
     loop {
         screen.pump();
-        work::collect(&mut s);
         for h in HAPPENED.take() {
             // 閉じる前に行う。後にすると、打ちかけの名前などが消える
             if screen.size.0 > 0 {
                 screen.handle(&mut s, h);
             }
         }
+        work::collect(&mut s);
         for c in std::mem::take(&mut *COMMANDS.lock().unwrap_or_else(|e| e.into_inner())) {
             match c {
                 Command::Open(r) => screen.open(&mut s, r),
