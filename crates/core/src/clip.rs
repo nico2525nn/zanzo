@@ -130,9 +130,9 @@ impl Shelf {
         let old = list.with_extension(format!("broken-{now}.db"));
         crate::replace(&list, &old)?;
         fs::remove_file(self.data.join("clips.db-journal")).ok();
-        // まとめて読むと、壊れた所で全部が止まる。1行ずつ読む
+        // まとめて読むと、壊れた所で全部が止まる。1行ずつ読む。行の数も、壊れていて当てにならないことがある
         let Ok(broken) = Db::open(&old, false) else { return Ok(()) };
-        let most = broken.rows("SELECT max(rowid) FROM clips", &[], |r| r.int(0)).ok().and_then(|v| v.first().copied()).unwrap_or(10_000);
+        let most = broken.rows("SELECT max(rowid) FROM clips", &[], |r| r.int(0)).ok().and_then(|v| v.first().copied()).unwrap_or(10_000).min(100_000);
         let new = self.db(true)?;
         for n in 1..=most {
             let row = broken.rows(&format!("{LOAD} WHERE clips.rowid = ?"), &[Value::Int(n)], |r| Clip::read(self, r));

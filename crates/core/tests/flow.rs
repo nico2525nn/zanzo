@@ -704,6 +704,24 @@ fn lost_sound_becomes_silence() {
     let format = Format { video_entry: m.video.entry.clone(), audio_entry: m.audio.as_ref().unwrap().entry.clone(), audio_rate: 48_000, width: 320, height: 180, ..Default::default() };
     record_as(&d.0.join("ring"), 1, &m, &all, &format, 900 * SECOND);
     let (got, _) = ring::snapshot(&d.0.join("ring"), 900 * SECOND).unwrap();
+    // 長く眠っていた PC でも、無音は頼んだ長さの分しか作らない
+    let late: Vec<_> = tracks(&m).into_iter().map(|(v, mut s)| {
+        if s.pts >= 5 * SECOND {
+            s.shift(60 * 3600 * SECOND);
+        }
+        (v, s)
+    }).collect();
+    let slept = d.0.join("slept");
+    let mut w = Writer::create(&slept, 1, 900 * SECOND, format.clone()).unwrap();
+    for (i, (v, s)) in late.iter().enumerate() {
+        let mut b = vec![0; s.size as usize];
+        m.sources[s.source as usize].read_exact_at(s.offset, &mut b).unwrap();
+        if *v { w.video(&zanzo_core::media::Sample { key: s.key || i == 0, ..*s }, &b).unwrap() } else { w.audio(false, s, &b).unwrap() }
+    }
+    w.flush().unwrap();
+    let (long, _) = ring::snapshot(&slept, 40 * SECOND).unwrap();
+    assert!((long.duration() - 40 * SECOND).abs() < SECOND, "{}", long.duration());
+    assert!(long.audio.unwrap().samples.len() < 40 * 47 + 10);
     let a = &got.audio.as_ref().unwrap().samples;
     assert!(a.windows(2).all(|w| w[1].pts - w[0].end() < SECOND / 50));
     let p = d.0.join("gap.mp4");

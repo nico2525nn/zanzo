@@ -271,7 +271,6 @@ fn join(sources: Vec<Source>, segments: Vec<(u32, (Format, u64, Vec<Row>))>) -> 
         for (a, slot) in [(audio, &mut m.audio), (voiced, &mut m.voiced)] {
             let mut a = a;
             a.samples.retain(|s| s.end() > m.start);
-            quiet_gaps(&mut a, &mut m.sources);
             m.end = m.end.max(a.end().unwrap_or(m.end));
             *slot = Some(a).filter(|a| !a.samples.is_empty());
         }
@@ -594,7 +593,12 @@ pub fn snapshot_of(dir: &Path, session: u64, last: Ticks) -> Result<(Media, Form
     found.iter_mut().for_each(|f| f.0 = n - 1 - f.0);
     let (m, f) = join(sources, found)?;
     let from = m.end - last;
-    Ok((if m.start < from { m.slice(from, m.end)? } else { m }, f))
+    let mut m = if m.start < from { m.slice(from, m.end)? } else { m };
+    // 切り出した後で埋める。スリープを挟んだ録画では、途切れが何十時間にもなる
+    for a in [&mut m.audio, &mut m.voiced].into_iter().flatten() {
+        quiet_gaps(a, &mut m.sources);
+    }
+    Ok((m, f))
 }
 
 /// 区間1つの中身。余白の読み出しに使う。
