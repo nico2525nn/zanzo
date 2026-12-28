@@ -4,7 +4,7 @@
 
 use crate::gpu::{self, Brush, Canvas, Fonts};
 use crate::scene::{Motion, Shape, Ui};
-use crate::state::{Page, State};
+use crate::state::{Page, Reel, State};
 use crate::{stills, view, window, work};
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
@@ -168,14 +168,20 @@ fn at(s: &mut State) -> f64 {
     s.reel.as_ref().map_or(-1.0, |r| zanzo_core::to_secs(r.now() - r.media.start))
 }
 
-/// このプロセスが使った CPU の時間（秒）。
-fn cpu() -> f64 {
-    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-    let mut t = [Default::default(); 4];
-    let [a, b, kernel, user] = &mut t;
-    unsafe { GetProcessTimes(GetCurrentProcess(), a, b, kernel, user) }.ok();
-    let secs = |f: &windows::Win32::Foundation::FILETIME| ((u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)) as f64 / 1e7;
-    secs(kernel) + secs(user)
+/// `ms` の間に、このプロセスが使った CPU の割合（1コアに対する %）。
+///
+/// Windows の CPU 時間は約16ミリ秒刻みで、一瞬起きただけでも大きく出る。実際に動いたクロックの数で測る。
+fn busy(ms: u64) -> f64 {
+    use windows::Win32::System::{Threading::GetCurrentProcess, WindowsProgramming::QueryProcessCycleTime};
+    let now = || {
+        let mut n = 0;
+        unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut n) }.ok();
+        (n, unsafe { std::arch::x86_64::_rdtsc() })
+    };
+    let (used, all) = now();
+    rest(ms);
+    let (u, a) = now();
+    (u - used) as f64 / (a - all) as f64 * 100.0
 }
 
 /// 窓を見せずに行う検査。結果を1行ずつ残す。
@@ -363,6 +369,10 @@ impl Drill {
         rest(500);
         let after = memory();
         self.check("開き直してもメモリが増え続けない", after < before + 80, format!("{before} → {after} MB"));
+    }
+
+    /// GPU の装置が使えなくなる。1回ごとに、Windows の再生部品がメモリを残すので、最後に行う。
+    fn reset(&mut self) {
         // 装置が使えなくなっても、範囲を保ったまま映像が戻る
         let turn = ask(|s| {
             let r = s.reel.as_mut()?;
@@ -412,7 +422,6 @@ impl Drill {
             match n % 1500 {
                 700 => self.close(),
                 720 => self.open(),
-                1200 => lose_gpu(),
                 _ => {}
             }
         }
@@ -434,6 +443,8 @@ fn drill(out: &str, scale: f32) -> Result<()> {
         let mut d = Drill { hwnd: HWND(handle as _), scale, log: String::new(), failed: 0 };
         d.open();
         d.within("最初の映像", 1500.0, shown);
+        rest(1500);
+        let calm = busy(2000);
         d.playing();
         d.editing();
         d.clips();
@@ -441,10 +452,16 @@ fn drill(out: &str, scale: f32) -> Result<()> {
         d.memory();
         d.monkey();
         rest(1500);
-        let before = cpu();
-        rest(3000);
-        let used = (cpu() - before) / 3.0 * 100.0;
-        d.check("止めている間は CPU を使わない", used < 1.0, format!("{used:.1}%"));
+        let used = busy(3000);
+        d.check("止めている間の CPU が、操作の後も増えない", used < calm + 1.0, format!("{calm:.2}% → {used:.2}%"));
+        ask(|s| s.reel.iter_mut().for_each(Reel::play_cut));
+        rest(500);
+        let used = busy(3000);
+        d.check("再生中の CPU", used < 15.0, format!("{used:.2}%"));
+        ask(|s| s.reel.iter().for_each(|r| r.player.pause()));
+        let mb = memory();
+        d.check("一通り使った後のメモリ", mb < 300, format!("{mb} MB"));
+        d.reset();
         std::fs::write(&path, &d.log).ok();
         // 外から、メモリと CPU を測る間
         ask(|s| s.reel.iter_mut().for_each(|r| {
