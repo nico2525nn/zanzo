@@ -396,6 +396,8 @@ pub struct Scroll {
     /// 中身の高さと、見えている高さ。
     pub full: f32,
     pub seen: f32,
+    /// 送る棒の、つかんだ所。棒の上端から。
+    pub grip: f32,
     /// 最後に動いた時刻。止まったら、しばらくして棒を消す。
     pub moved: f64,
     last: f64,

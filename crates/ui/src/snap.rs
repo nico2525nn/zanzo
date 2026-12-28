@@ -8,10 +8,13 @@ use crate::state::{Page, State};
 use crate::{stills, view, window, work};
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL};
+use zanzo_core::SECOND;
 
 pub fn asked() -> bool {
     let args: Vec<String> = std::env::args().collect();
@@ -113,7 +116,7 @@ fn snap(out: &str, scene: &str, scale: f32, hover: Option<String>, scroll: Optio
 }
 
 fn seed(c: &zanzo_core::config::Config) -> Result<()> {
-    use zanzo_core::{SECOND, clip::New, ring};
+    use zanzo_core::{clip::New, ring};
     let (m, format) = ring::snapshot(&c.buffer, c.keep())?;
     for n in 0..14 {
         let from = m.start + (n * 7 + 3) * SECOND;
@@ -135,159 +138,261 @@ fn memory() -> usize {
     m.PagefileUsage >> 20
 }
 
-/// 窓を見せず、音も出さずに、本物の再生と操作を一通り行い、かかった時間を書き出す。
-fn drill(out: &str, scale: f32) -> Result<()> {
-    use std::sync::mpsc::channel;
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL};
-    let start = Instant::now();
-    gpu::warm();
-    std::thread::spawn(crate::player::warm);
-    let mut s = State::new(Default::default());
-    s.configure(zanzo_pc::paths::config());
-    let hwnd = window::create()?;
-    let made = start.elapsed();
-    let (path, handle) = (out.to_string(), hwnd.0 as isize);
-    std::thread::spawn(move || {
-        let mut log = format!("window {made:?}\n");
-        let hwnd = windows::Win32::Foundation::HWND(handle as _);
-        // 画面のスレッドで調べ、答えを受け取る
-        fn ask<R: Send + 'static>(f: impl FnOnce(&mut State) -> R + Send + 'static) -> R {
-            let (tx, rx) = channel();
-            work::post(move |s| drop(tx.send(f(s))));
-            rx.recv().expect("screen")
+/// 画面のスレッドに頼んで、答えを受け取る。
+fn ask<R: Send + 'static>(f: impl FnOnce(&mut State) -> R + Send + 'static) -> R {
+    let (tx, rx) = std::sync::mpsc::channel();
+    work::post(move |s| drop(tx.send(f(s))));
+    rx.recv().expect("screen")
+}
+fn rest(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+fn shown(s: &mut State) -> bool {
+    !s.loading && s.reel.as_ref().is_some_and(|r| r.player.is_shown())
+}
+/// GPU の装置が使えなくなったことにする。
+fn lose_gpu() {
+    if let Ok(d) = gpu::shared() {
+        gpu::discard(d.turn);
+    }
+}
+/// 今の位置（秒）。
+fn at(s: &mut State) -> f64 {
+    s.reel.as_ref().map_or(-1.0, |r| zanzo_core::to_secs(r.now() - r.media.start))
+}
+
+/// このプロセスが使った CPU の時間（秒）。
+fn cpu() -> f64 {
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let mut t = [Default::default(); 4];
+    let [a, b, kernel, user] = &mut t;
+    unsafe { GetProcessTimes(GetCurrentProcess(), a, b, kernel, user) }.ok();
+    let secs = |f: &windows::Win32::Foundation::FILETIME| ((u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)) as f64 / 1e7;
+    secs(kernel) + secs(user)
+}
+
+/// 窓を見せずに行う検査。結果を1行ずつ残す。
+struct Drill {
+    hwnd: HWND,
+    scale: f32,
+    log: String,
+    failed: u32,
+}
+
+impl Drill {
+    fn check(&mut self, name: &str, ok: bool, seen: impl std::fmt::Display) {
+        self.failed += u32::from(!ok);
+        self.log += &format!("{} {name}: {seen}\n", if ok { "合格" } else { "不合格" });
+    }
+    /// `f` が真になるまで待ち、`limit` ミリ秒以内なら合格。
+    fn within(&mut self, name: &str, limit: f64, f: fn(&mut State) -> bool) {
+        let ms = Self::wait(f);
+        self.check(name, ms <= limit, format!("{ms:.0} ms（{limit:.0} 以内）"));
+    }
+    fn wait(f: fn(&mut State) -> bool) -> f64 {
+        let t = Instant::now();
+        while !ask(f) && t.elapsed().as_secs() < 8 {
+            rest(2);
         }
-        let until = |f: fn(&mut State) -> bool| {
-            let t = Instant::now();
-            while !ask(f) && t.elapsed().as_secs() < 8 {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            t.elapsed().as_secs_f64() * 1000.0
-        };
-        let shown = |s: &mut State| s.reel.as_ref().is_some_and(|r| r.player.is_shown() || r.player.failed().is_some());
-        let at = |s: &mut State| s.reel.as_ref().map_or(-1.0, |r| zanzo_core::to_secs(r.now() - r.media.start));
-        let send = |m, w: usize, l: isize| drop(unsafe { PostMessageW(Some(hwnd), m, WPARAM(w), LPARAM(l)) });
-        let key = |k: usize| send(WM_KEYDOWN, k, 0);
-        let mouse = |m, x: f32, y: f32| send(m, 0, (((y * scale) as isize) << 16) | (x * scale) as isize);
-        let open = || window::order(window::Order::Open(RECT { left: 0, top: 0, right: (view::PANEL.0 * scale) as i32, bottom: (view::PANEL.1 * scale) as i32 }));
-        let rest = |ms| std::thread::sleep(Duration::from_millis(ms));
-        open();
+        t.elapsed().as_secs_f64() * 1000.0
+    }
+    fn send(&self, m: u32, w: usize, l: isize) {
+        unsafe { PostMessageW(Some(self.hwnd), m, WPARAM(w), LPARAM(l)) }.ok();
+    }
+    fn key(&self, k: u16) {
+        self.send(WM_KEYDOWN, usize::from(k), 0);
+    }
+    fn mouse(&self, m: u32, x: f32, y: f32) {
+        self.send(m, 0, self.spot(x, y));
+    }
+    fn wheel(&self, x: f32, y: f32, up: bool, ctrl: bool) {
+        let turn = if up { 120i16 } else { -120 };
+        // 窓は画面の左上にあるので、画面での位置も同じになる
+        self.send(WM_MOUSEWHEEL, usize::from(turn as u16) << 16 | if ctrl { 8 } else { 0 }, self.spot(x, y));
+    }
+    fn spot(&self, x: f32, y: f32) -> isize {
+        ((y * self.scale) as isize) << 16 | (x * self.scale) as isize
+    }
+    fn open(&self) {
+        let px = |v: f32| (v * self.scale) as i32;
+        window::command(window::Command::Open(RECT { left: 0, top: 0, right: px(view::PANEL.0), bottom: px(view::PANEL.1) }));
         work::post(work::live);
-        log += &format!("loaded {:.0}", until(|s| s.reel.is_some()));
-        log += &format!(", ready {:.0}", until(|s| s.reel.as_ref().is_some_and(|r| r.player.is_ready())));
-        log += &format!(", first frame {:.0} ms\n", until(shown));
-        log += &format!("since start {:?}, failed {:?}\n", start.elapsed(), ask(|s| s.reel.as_ref().map(|r| r.player.failed())));
-        ask(|s| s.reel.iter().for_each(|r| r.player.set_muted(true)));
-        // 頭出し
+    }
+    fn close(&self) {
+        window::command(window::Command::Hide);
+        work::post(State::release);
+    }
+
+    fn playing(&mut self) {
         let len = ask(|s| s.reel.as_ref().map_or(0, |r| r.media.duration()));
         let mut times: Vec<f64> = (0..20).map(|i| {
             let to = len / 1000 * (i * 613 % 1000);
             ask(move |s| s.reel.iter_mut().for_each(|r| r.seek(r.media.start + to, true)));
-            until(shown)
+            Self::wait(shown)
         }).collect();
         times.sort_by(f64::total_cmp);
-        log += &format!("seek ms: median {:.0}, worst {:.0}\n", times[10], times[19]);
-        // 1コマずつ
+        self.check("頭出し", times[19] <= 200.0, format!("中央 {:.0} ms、最悪 {:.0} ms", times[10], times[19]));
         let a = ask(at);
-        key(0xbe);
-        until(shown);
+        self.key(VK_OEM_PERIOD.0);
+        rest(50);
+        Self::wait(shown);
         let b = ask(at);
-        key(0xbc);
-        until(shown);
-        log += &format!("step +{:.4} back {:.4}\n", b - a, ask(at) - b);
-        // 再生
-        key(0x24);
-        until(shown);
+        self.key(VK_OEM_COMMA.0);
+        rest(50);
+        Self::wait(shown);
+        let c = ask(at);
+        self.check("1コマ送り", (0.010..0.025).contains(&(b - a)) && (0.010..0.025).contains(&(b - c)), format!("+{:.4} -{:.4}", b - a, b - c));
+        self.key(VK_HOME.0);
+        rest(50);
+        Self::wait(shown);
         let a = ask(at);
-        key(0x20);
-        let t = Instant::now();
-        rest(4000);
-        log += &format!("played {:.2} s in {:.2} s\n", ask(at) - a, t.elapsed().as_secs_f64());
-        rest(1000);
-        key(0x20);
-        rest(200);
-        log += &format!("paused {}\n", ask(|s| s.reel.as_ref().is_some_and(|r| !r.player.is_playing())));
-        // 範囲の終わりで止まる
-        ask(|s| s.reel.iter_mut().for_each(|r| r.seek(r.to - zanzo_core::SECOND, true)));
-        until(shown);
-        key(0x20);
+        self.key(VK_SPACE.0);
+        rest(3000);
+        let by = ask(at) - a;
+        self.check("再生の速さ", (2.8..3.1).contains(&by), format!("3秒で {by:.2} 秒"));
+        self.key(VK_SPACE.0);
+        rest(100);
+        let still = ask(|s| s.reel.as_ref().is_some_and(|r| !r.player.is_playing()));
+        self.check("一時停止", still, still);
+        ask(|s| s.reel.iter_mut().for_each(|r| r.seek(r.to - SECOND, true)));
+        Self::wait(shown);
+        self.key(VK_SPACE.0);
         rest(2500);
-        log += &format!("stopped at end: {}, off by {:.3} s\n", ask(|s| s.reel.as_ref().is_some_and(|r| !r.player.is_playing())), ask(|s| s.reel.as_ref().map_or(9.0, |r| zanzo_core::to_secs(r.now() - r.to))));
-        rest(1500);
-        log += &format!("still there: {:.3}\n", ask(|s| s.reel.as_ref().map_or(9.0, |r| zanzo_core::to_secs(r.now() - r.to))));
-        // 左のつまみを引く
-        let grip = ask(|s| s.reel.as_ref().map_or(0.0, |r| 94.0 + r.place(r.from) * view::film_width(r) - 7.0));
-        let from = ask(|s| s.reel.as_ref().map_or(0, |r| r.from));
-        mouse(WM_LBUTTONDOWN, grip, 630.0);
+        let off = |s: &mut State| s.reel.as_ref().map_or(9.0, |r| if r.player.is_playing() { 9.0 } else { zanzo_core::to_secs(r.now() - r.to) });
+        let off = ask(off);
+        self.check("範囲の終わりで止まる", off.abs() < 0.03, format!("ずれ {off:.3} 秒"));
+        // 録画の最後まで再生した後、位置を変えても、ひとりでに進まない
+        ask(|s| s.reel.iter_mut().for_each(|r| { r.seek(r.media.end - SECOND, true); r.bounded = false; r.player.play(); }));
+        rest(2000);
+        self.key(VK_LEFT.0);
+        rest(50);
+        Self::wait(shown);
+        let a = ask(at);
+        rest(500);
+        let by = ask(at) - a;
+        self.check("最後まで見た後も止まったまま", by.abs() < 0.001, format!("{by:.3} 秒"));
+    }
+
+    fn editing(&mut self) {
+        let (x, from) = ask(|s| s.reel.as_ref().map_or((0.0, 0), |r| (view::film(r).x + r.place(r.from) * view::film(r).w - 7.0, r.from)));
+        self.mouse(WM_LBUTTONDOWN, x, 630.0);
         (1..=30).for_each(|i| {
-            mouse(WM_MOUSEMOVE, grip + i as f32 * 2.0, 630.0);
+            self.mouse(WM_MOUSEMOVE, x + i as f32 * 2.0, 630.0);
             rest(8);
         });
-        mouse(WM_LBUTTONUP, grip + 60.0, 630.0);
-        until(shown);
-        log += &format!("dragged {:.2} s\n", ask(move |s| s.reel.as_ref().map_or(0.0, |r| zanzo_core::to_secs(r.from - from))));
-        // 保存、一覧、設定、クリップ
-        key(0x0d);
-        log += &format!("saved {:.0} ms", until(|s| s.busy.is_none() && s.reel.as_ref().is_some_and(|r| !r.changed())));
-        log += &format!(" {:?}\n", ask(|s| s.note.as_ref().map(|n| n.text.clone())));
-        key(0x32);
-        log += &format!("library {:.0} ms", until(|s| !s.clips.is_empty()));
-        log += &format!(", covers {:.0} ms\n", until(|s| s.covers.values().filter(|c| c.is_some()).count() >= s.visible.len().min(6)));
-        (0..10).for_each(|_| send(WM_MOUSEWHEEL, (-120i32 as u32 as usize) << 16, 0));
-        rest(600);
-        log += &format!("scrolled {:.0}\n", ask(|s| s.library.at));
-        key(0x33);
-        rest(400);
-        key(0x32);
-        until(|s| !s.clips.is_empty());
+        self.mouse(WM_LBUTTONUP, x + 60.0, 630.0);
+        rest(50);
+        Self::wait(shown);
+        let by = ask(move |s| s.reel.as_ref().map_or(0.0, |r| zanzo_core::to_secs(r.from - from)));
+        self.check("つまみを引く", by > 1.0, format!("{by:.2} 秒"));
+        let long = |s: &mut State| s.reel.as_ref().map_or(0, |r| r.view.1 - r.view.0);
+        let before = ask(long);
+        self.wheel(400.0, 630.0, true, true);
+        rest(100);
+        let after = ask(long);
+        self.check("ホイールで拡大", after < before, format!("{} → {} 秒", before / SECOND, after / SECOND));
+        self.key(VK_RETURN.0);
+        rest(20);
+        self.within("保存", 1000.0, |s| !s.saving && s.reel.as_ref().is_some_and(|r| !r.changed()));
+    }
+
+    fn clips(&mut self) {
+        self.key(VK_2.0);
+        self.within("一覧", 300.0, |s| !s.clips.is_empty());
+        self.within("一覧の絵", 1000.0, |s| s.covers.values().any(Option::is_some));
+        self.wheel(400.0, 300.0, false, false);
+        rest(500);
+        let y = ask(|s| s.library.at);
+        self.check("一覧を送る", y > 50.0, format!("{y:.0}"));
         ask(|s| {
             let c = s.clips[0].clone();
             work::open_clip(s, c);
         });
-        log += &format!("clip {:.0} ms\n", until(shown));
-        // 開け閉めを繰り返す
+        self.within("クリップを開く", 500.0, shown);
+        // 切り直しても、開いたまま。保存中に動かした範囲も残る
+        let id = ask(|s| {
+            let r = s.reel.as_mut()?;
+            r.set_from(r.from + SECOND);
+            let id = r.player.id;
+            work::save(s, false);
+            let r = s.reel.as_mut()?;
+            r.set_to(r.to - SECOND);
+            Some(id)
+        });
+        Self::wait(|s| !s.saving);
+        let kept = ask(move |s| s.reel.as_ref().is_some_and(|r| Some(r.player.id) == id && r.changed()));
+        self.check("切り直しの間に動かした範囲が残る", kept, kept);
+        // 素早く2回押しても、「消す」の確認は素通りしない
+        let n = ask(|s| s.clips.len());
+        for _ in 0..2 {
+            self.mouse(WM_LBUTTONDOWN, 890.0, 26.0);
+            self.mouse(WM_LBUTTONUP, 890.0, 26.0);
+            rest(60);
+        }
+        let asking = ask(|s| s.confirming_delete && s.saved().is_some());
+        self.check("消すのを2回押しても残る", asking, asking);
+        rest(900);
+        self.mouse(WM_LBUTTONDOWN, 890.0, 26.0);
+        self.mouse(WM_LBUTTONUP, 890.0, 26.0);
+        rest(20);
+        Self::wait(|s| s.page == Page::Library && !s.listing && !s.clips.is_empty());
+        let left = ask(|s| s.clips.len());
+        self.check("確かめてから消す", left + 1 == n, format!("{n} → {left} 本"));
+    }
+
+    fn memory(&mut self) {
         for _ in 0..5 {
-            window::order(window::Order::Hide);
-            work::post(|s| s.release());
-            rest(150);
-            open();
-            work::post(work::live);
-            log += &format!("reopened {:.0} ms\n", until(shown));
+            self.close();
+            rest(100);
+            self.open();
+            Self::wait(shown);
         }
-        // 開き直しを繰り返しても、メモリが増え続けない
-        log += &format!("memory {} MB", memory());
-        for n in 1..=60 {
+        rest(500);
+        let before = memory();
+        for _ in 0..40 {
             ask(work::live);
-            until(shown);
-            if n % 20 == 0 {
-                rest(500);
-                log += &format!(", {n} loads {}", memory());
-            }
+            Self::wait(shown);
         }
-        log += "\n";
-        // GPU がリセットされても、映像ごと元に戻る
-        gpu::lose();
+        rest(500);
+        let after = memory();
+        self.check("開き直してもメモリが増え続けない", after < before + 80, format!("{before} → {after} MB"));
+        // 装置が使えなくなっても、範囲を保ったまま映像が戻る
+        let turn = ask(|s| {
+            let r = s.reel.as_mut()?;
+            r.set_from(r.from + 3 * SECOND);
+            Some((r.player.id, r.from))
+        });
+        lose_gpu();
         window::wake();
-        rest(300);
-        log += &format!("recovered {:.0} ms\n", until(shown));
-        // でたらめに操作する。落ちず、固まらないこと
+        rest(1200);
+        Self::wait(shown);
+        let back = ask(move |s| s.reel.as_ref().is_some_and(|r| r.player.is_current() && turn.is_some_and(|t| t.0 != r.player.id && t.1 == r.from)));
+        self.check("GPU がリセットされても戻る", back, back);
+    }
+
+    /// でたらめに操作する。落ちず、固まらないこと。
+    fn monkey(&mut self) {
         let mut seed = 20_261_228_u64;
         let mut dice = move |n: u64| {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
             (seed >> 33) % n
         };
-        let (mut worst, keys) = (0.0_f64, [0x20, 0x25, 0x27, 0x24, 0x23, 0x31, 0x32, 0x33, 0x49, 0x4f, 0x50, 0x52, 0x46, 0x56, 0x0d, 0x09, 0xbc, 0xbe, 0x22, 0x21, 0x26, 0x28, 0x1b]);
+        let keys = [VK_SPACE, VK_LEFT, VK_RIGHT, VK_HOME, VK_END, VK_1, VK_2, VK_3, VK_I, VK_O, VK_P, VK_R, VK_F, VK_V, VK_M, VK_RETURN, VK_TAB, VK_OEM_COMMA, VK_OEM_PERIOD, VK_NEXT, VK_PRIOR, VK_UP, VK_DOWN, VK_ESCAPE];
+        let mut worst = 0.0_f64;
         for n in 0..6000 {
             // 上下の端は、押せるものが集まっている
             let y = match dice(3) { 0 => dice(52), 1 => 600 + dice(96), _ => dice(696) } as f32;
             let x = dice(960) as f32;
             match dice(12) {
-                0..=2 => key(keys[dice(keys.len() as u64) as usize]),
-                3..=5 => { mouse(WM_LBUTTONDOWN, x, y); mouse(WM_LBUTTONUP, x, y); }
-                6 => mouse(WM_LBUTTONDOWN, x, y),
-                7 => mouse(WM_LBUTTONUP, x, y),
-                8 => send(WM_MOUSEWHEEL, ((if dice(2) == 0 { 120i32 } else { -120 }) as u32 as usize) << 16, 0),
-                _ => mouse(WM_MOUSEMOVE, x, y),
+                0..=2 => self.key(keys[dice(keys.len() as u64) as usize].0),
+                3..=5 => {
+                    self.mouse(WM_LBUTTONDOWN, x, y);
+                    self.mouse(WM_LBUTTONUP, x, y);
+                }
+                6 => self.mouse(WM_LBUTTONDOWN, x, y),
+                7 => self.mouse(WM_LBUTTONUP, x, y),
+                8 => self.wheel(x, y, dice(2) == 0, dice(2) == 0),
+                _ => self.mouse(WM_MOUSEMOVE, x, y),
             }
             if n % 5 == 0 {
                 rest(8);
@@ -298,23 +403,51 @@ fn drill(out: &str, scale: f32) -> Result<()> {
                 worst = worst.max(t.elapsed().as_secs_f64() * 1000.0);
             }
             match n % 1500 {
-                700 => { window::order(window::Order::Hide); work::post(|s| s.release()); }
-                720 => { open(); work::post(work::live); }
-                1200 => gpu::lose(),
+                700 => self.close(),
+                720 => self.open(),
+                1200 => lose_gpu(),
                 _ => {}
             }
         }
-        log += &format!("random input: worst answer {worst:.0} ms, page {:?}, player {:?}\n", ask(|s| s.page), ask(|s| s.reel.as_ref().map(|r| r.player.failed())));
+        self.check("でたらめな操作で固まらない", worst < 1000.0, format!("最悪の返事 {worst:.0} ms"));
+        rest(1200);
         ask(work::live);
-        log += &format!("still works {:.0} ms\n", until(shown));
-        log += &format!("last note {:?}\n", ask(|s| s.note.as_ref().map(|n| n.text.clone())));
-        std::fs::write(&path, &log).ok();
+        self.within("その後も使える", 1500.0, shown);
+    }
+}
+
+/// 窓を見せず、音も出さずに、本物の再生と操作を一通り行う。1つでも不合格なら、失敗で終わる。
+fn drill(out: &str, scale: f32) -> Result<()> {
+    gpu::warm();
+    std::thread::spawn(crate::player::warm);
+    let mut s = State::new(Default::default());
+    s.configure(zanzo_pc::paths::config());
+    let (path, handle) = (out.to_string(), window::create()?.0 as isize);
+    std::thread::spawn(move || {
+        let mut d = Drill { hwnd: HWND(handle as _), scale, log: String::new(), failed: 0 };
+        d.open();
+        d.within("最初の映像", 1500.0, shown);
+        d.playing();
+        d.editing();
+        d.clips();
+        ask(work::live);
+        d.memory();
+        d.monkey();
+        rest(1500);
+        let before = cpu();
+        rest(3000);
+        let used = (cpu() - before) / 3.0 * 100.0;
+        d.check("止めている間は CPU を使わない", used < 1.0, format!("{used:.1}%"));
+        std::fs::write(&path, &d.log).ok();
         // 外から、メモリと CPU を測る間
-        ask(|s| s.reel.iter_mut().for_each(|r| { r.player.set_muted(true); r.seek(r.media.start, true); r.play(); }));
+        ask(|s| s.reel.iter_mut().for_each(|r| {
+            r.seek(r.media.start, true);
+            r.play();
+        }));
         rest(8000);
         ask(|s| s.reel.iter().for_each(|r| r.player.pause()));
-        rest(5000);
-        window::order(window::Order::Quit);
+        rest(4000);
+        std::process::exit(d.failed.min(1) as i32);
     });
-    window::run(hwnd, s)
+    window::run(HWND(handle as _), s)
 }

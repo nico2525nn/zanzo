@@ -25,14 +25,30 @@ thread_local! {
     static NODES: RefCell<Vec<Node>> = const { RefCell::new(Vec::new()) };
     static SCALE: Cell<f32> = const { Cell::new(1.0) };
     static ASKED: Cell<bool> = const { Cell::new(false) };
+    static FOCUS: RefCell<Option<String>> = const { RefCell::new(None) };
+    static NOTE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// 今触れるものを伝える。
-pub fn update(hits: &[Hit], scale: f32) {
+/// 今触れるもの、キーで選んでいるもの、出ている知らせを伝える。
+pub fn update(hwnd: HWND, hits: &[Hit], scale: f32, focus: Option<&str>, note: Option<&str>) {
     if ASKED.get() {
         SCALE.set(scale);
         let node = |h: &Hit| Node { key: h.key.clone(), name: h.name.clone(), at: h.at, on: h.on, press: matches!(h.does, Does::Press(_)) };
         NODES.set(hits.iter().filter(|h| !h.name.is_empty() && !h.at.is_empty()).map(node).collect());
+        if FOCUS.with_borrow(|f| f.as_deref() != focus) {
+            FOCUS.set(focus.map(Into::into));
+            if let Some(k) = focus {
+                let item: IRawElementProviderSimple = Item(hwnd, k.into()).into();
+                unsafe { UiaRaiseAutomationEvent(&item, UIA_AutomationFocusChangedEventId) }.ok();
+            }
+        }
+        if NOTE.with_borrow(|n| n.as_deref() != note) {
+            NOTE.set(note.map(Into::into));
+            if let Some(words) = note {
+                let root: IRawElementProviderSimple = Root(hwnd).into();
+                unsafe { UiaRaiseNotificationEvent(&root, NotificationKind_Other, NotificationProcessing_MostRecent, &words.into(), &"note".into()) }.ok();
+            }
+        }
     }
 }
 
@@ -114,7 +130,8 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
         NODES.with_borrow(|v| child(self.0, v.iter().rev().find(at)))
     }
     fn GetFocus(&self) -> Result<IRawElementProviderFragment> {
-        Err(windows::core::Error::empty())
+        let key = FOCUS.with_borrow(Clone::clone).ok_or_else(windows::core::Error::empty)?;
+        find(&key, |_, n, _| child(self.0, Some(n)))?
     }
 }
 
@@ -143,6 +160,8 @@ impl IRawElementProviderSimple_Impl for Item_Impl {
                 _ => UIA_TextControlTypeId.0,
             }),
             UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId | UIA_IsEnabledPropertyId => VARIANT::from(true),
+            UIA_IsKeyboardFocusablePropertyId => VARIANT::from(n.press),
+            UIA_HasKeyboardFocusPropertyId => VARIANT::from(FOCUS.with_borrow(|f| f.as_deref() == Some(&*n.key))),
             _ => VARIANT::default(),
         })
     }

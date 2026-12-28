@@ -23,21 +23,21 @@ mod win {
 
     /// 部品から届いた知らせ。
     #[derive(Default)]
-    struct News {
+    struct Progress {
         /// 長さや大きさが分かった。これより前には、位置を変えられない。
         ready: AtomicBool,
         shown: AtomicBool,
         seeking: AtomicBool,
         ended: AtomicBool,
-        /// GPU がリセットされた。作り直すしかない。
+        /// GPU の装置が使えなくなった。作り直すしかない。
         lost: AtomicBool,
         failed: AtomicI32,
         code: AtomicU32,
     }
 
     #[implement(IMFMediaEngineNotify)]
-    struct Ear(Arc<News>);
-    impl IMFMediaEngineNotify_Impl for Ear_Impl {
+    struct Listener(Arc<Progress>);
+    impl IMFMediaEngineNotify_Impl for Listener_Impl {
         fn EventNotify(&self, event: u32, one: usize, two: u32) -> windows::core::Result<()> {
             let n = &self.0;
             match MF_MEDIA_ENGINE_EVENT(event as i32) {
@@ -46,10 +46,12 @@ mod win {
                 MF_MEDIA_ENGINE_EVENT_SEEKED => n.seeking.store(false, Relaxed),
                 MF_MEDIA_ENGINE_EVENT_ENDED => n.ended.store(true, Relaxed),
                 MF_MEDIA_ENGINE_EVENT_RESOURCELOST => n.lost.store(true, Relaxed),
-                MF_MEDIA_ENGINE_EVENT_ERROR | MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR => {
+                MF_MEDIA_ENGINE_EVENT_ERROR => {
                     n.code.store(two, Relaxed);
                     n.failed.store(one.max(1) as i32, Relaxed);
                 }
+                // 音か映像の片方だけが出せない（ヘッドホンを抜いたなど）。もう片方は続いている
+                MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR => zanzo_pc::log("ui", &format!("player: a stream stopped ({one}, {two:#x})")),
                 _ => return Ok(()),
             }
             pc::wake();
@@ -136,8 +138,10 @@ mod win {
     pub struct Player {
         /// 作るたびに変わる番号。
         pub id: u32,
+        /// 使っている装置の番号。
+        gpu: u32,
         engine: IMFMediaEngineEx,
-        news: Arc<News>,
+        progress: Arc<Progress>,
         /// 次に行く位置と、ぴったり合わせるか。前の移動が終わるまで待たせ、最後の1つだけを行う。
         want: Cell<Option<(f64, bool)>>,
         /// 最後に頼んだ位置。移動が終わるまでは、ここにいることにする。
@@ -159,13 +163,13 @@ mod win {
     impl Player {
         pub fn new(file: Arc<Virtual>) -> Result<Self> {
             let gpu = gpu::shared()?;
-            let news = Arc::new(News::default());
+            let progress = Arc::new(Progress::default());
             unsafe {
-                let ear: IMFMediaEngineNotify = Ear(news.clone()).into();
+                let listener: IMFMediaEngineNotify = Listener(progress.clone()).into();
                 let mut at = None;
                 MFCreateAttributes(&mut at, 3)?;
                 let at = at.expect("attributes");
-                at.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &ear)?;
+                at.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &listener)?;
                 at.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &gpu.manager)?;
                 at.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_NV12.0 as u32)?;
                 let engine: IMFMediaEngineEx = factory()?.CreateInstance(0, &at)?.cast()?;
@@ -176,12 +180,12 @@ mod win {
                 engine.SetSourceFromByteStream(&stream, &BSTR::from("zanzo.mp4"))?;
                 static MADE: AtomicU32 = AtomicU32::new(0);
                 engine.SetMuted(pc::TRIAL)?;
-                Ok(Self { id: MADE.fetch_add(1, Relaxed), engine, news, want: Cell::new(None), aim: Cell::new(0.0), playing: Cell::new(false), size: Cell::new((0, 0)) })
+                Ok(Self { id: MADE.fetch_add(1, Relaxed), gpu: gpu.turn, engine, progress, want: Cell::new(None), aim: Cell::new(0.0), playing: Cell::new(false), size: Cell::new((0, 0)) })
             }
         }
         /// 届いた知らせに応じて、待たせていたことを行う。
         pub fn tick(&self) {
-            let n = &self.news;
+            let n = &self.progress;
             // 止めておかないと、次に位置を変えたときに、ひとりでに再生が続く
             if n.ended.load(Relaxed) && self.playing.get() {
                 self.pause();
@@ -197,7 +201,7 @@ mod win {
             }
         }
         fn go(&self, to: f64, exact: bool) {
-            self.news.ended.store(false, Relaxed);
+            self.progress.ended.store(false, Relaxed);
             self.aim.set(to);
             self.want.set(Some((to, exact)));
             self.tick();
@@ -210,16 +214,16 @@ mod win {
             self.go(to, false);
         }
         pub fn is_seeking(&self) -> bool {
-            self.want.get().is_some() || self.news.seeking.load(Relaxed)
+            self.want.get().is_some() || self.progress.seeking.load(Relaxed)
         }
         /// 今の位置（秒）。
         pub fn time(&self) -> f64 {
-            if self.is_seeking() || !self.news.ready.load(Relaxed) {
+            if self.is_seeking() || !self.progress.ready.load(Relaxed) {
                 return self.aim.get();
             }
             unsafe {
                 let t = self.engine.GetCurrentTime();
-                if self.news.ended.load(Relaxed) { t.max(self.engine.GetDuration()) } else { t }
+                if self.progress.ended.load(Relaxed) { t.max(self.engine.GetDuration()) } else { t }
             }
         }
         pub fn play(&self) {
@@ -239,18 +243,22 @@ mod win {
             unsafe { self.engine.SetMuted(on || pc::TRIAL) }.ok();
         }
         pub fn is_ready(&self) -> bool {
-            self.news.ready.load(Relaxed)
+            self.progress.ready.load(Relaxed)
         }
         /// 頼んだ位置の絵が出ているか。
         pub fn is_shown(&self) -> bool {
-            self.news.shown.load(Relaxed) && !self.is_seeking()
+            self.progress.shown.load(Relaxed) && !self.is_seeking()
         }
-        pub fn is_lost(&self) -> bool {
-            self.news.lost.load(Relaxed)
+        /// 今の装置で動いているか。違えば、作り直すまで絵が出ない。
+        pub fn is_current(&self) -> bool {
+            if self.progress.lost.load(Relaxed) {
+                gpu::discard(self.gpu);
+            }
+            gpu::is_current(self.gpu)
         }
         pub fn failed(&self) -> Option<String> {
-            let n = self.news.failed.load(Relaxed);
-            (n != 0).then(|| format!("{} ({n}, {:#x})", tr("Cannot play this", "再生できません"), self.news.code.load(Relaxed)))
+            let n = self.progress.failed.load(Relaxed);
+            (n != 0).then(|| format!("{} ({n}, {:#x})", tr("Cannot play this", "再生できません"), self.progress.code.load(Relaxed)))
         }
 
         /// 映像が出る面。準備ができていなければ `None`。使い終わったら閉じること。
@@ -333,8 +341,8 @@ impl Player {
     pub fn is_shown(&self) -> bool {
         true
     }
-    pub fn is_lost(&self) -> bool {
-        false
+    pub fn is_current(&self) -> bool {
+        true
     }
     pub fn failed(&self) -> Option<String> {
         None

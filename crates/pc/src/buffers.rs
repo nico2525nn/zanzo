@@ -15,6 +15,13 @@ pub fn used() -> Vec<PathBuf> {
     text.lines().filter(|l| !l.is_empty()).map(Into::into).collect()
 }
 
+/// 期限を過ぎた録画を消す。録画していない間も、時々呼ぶ。
+pub fn sweep(keep: Ticks) {
+    used().iter().for_each(|p| {
+        ring::expire(p, keep);
+    });
+}
+
 /// `now` を使い始める。他の場所の、期限を過ぎた録画を消す。
 pub fn begin(now: &Path, keep: Ticks) -> Result<()> {
     let before = used();

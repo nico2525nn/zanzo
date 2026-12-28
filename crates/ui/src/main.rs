@@ -21,8 +21,9 @@ mod window;
 mod work;
 
 use keys::{Key, Press};
-use state::{Origin, Page, State};
+use state::{Origin, Page, State, Tone};
 use zanzo_core::SECOND;
+use zanzo_core::lang::tr;
 
 /// 時間が来たことを行い、次に起きるまでの秒数を返す。
 fn poll(s: &mut State, clock: f64) -> f64 {
@@ -42,7 +43,7 @@ fn poll(s: &mut State, clock: f64) -> f64 {
         r.player.tick();
         if r.player.is_playing() {
             let left = r.stop_at_end();
-            wait = wait.min(r.frame_time(view::film_width(r)).min(left).as_secs_f64());
+            wait = wait.min(r.frame_time(view::film(r).w).min(left).as_secs_f64());
         }
     }
     wait
@@ -50,7 +51,8 @@ fn poll(s: &mut State, clock: f64) -> f64 {
 
 fn on_key(s: &mut State, p: &Press) {
     if p.key == Key::Escape {
-        if !std::mem::take(&mut s.doomed) {
+        // 長めに押したら閉じてしまう、ということがないようにする
+        if !p.again && !std::mem::take(&mut s.confirming_delete) {
             pc::close();
         }
         return;
@@ -104,13 +106,22 @@ fn on_key(s: &mut State, p: &Press) {
 
 fn edit(s: &mut State, key: char) {
     if key == 'r' && s.reel.as_ref().is_none_or(|r| matches!(r.origin, Origin::Live)) {
-        return work::live(s);
+        // 連打しても、同じ読み込みを重ねない
+        if !s.loading {
+            work::live(s);
+        }
+        return;
     }
     let Some(r) = &mut s.reel else { return };
     match key {
         ' ' => r.toggle(),
         'p' => r.play_cut(),
-        'm' => r.player.set_muted(!r.player.muted()),
+        'm' => {
+            let on = !r.player.muted();
+            r.player.set_muted(on);
+            // うっかり押すと、音が出ない理由が分からない
+            s.say(if on { tr("Sound off (M)", "音を消しました（M で戻す）") } else { tr("Sound on", "音を出します") }, Tone::Good);
+        }
         'v' => work::toggle_voice(s),
         'i' => r.set_from(r.now()),
         'o' => r.set_to(r.now()),

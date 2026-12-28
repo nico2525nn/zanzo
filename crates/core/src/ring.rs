@@ -84,6 +84,10 @@ struct Row {
 }
 
 impl Row {
+    fn new(kind: Kind, s: &Sample) -> Self {
+        let short = |t: Ticks| u32::try_from(t.max(0)).unwrap_or(u32::MAX);
+        Row { kind, key: s.key, size: s.size, pts: s.pts, delay: short(s.pts - s.dts), duration: short(s.duration) }
+    }
     fn sample(&self, source: u32, offset: u64) -> Sample {
         let dts = self.pts - Ticks::from(self.delay);
         Sample { source, offset, size: self.size, pts: self.pts, dts, duration: Ticks::from(self.duration), key: self.key }
@@ -108,8 +112,7 @@ impl Segment {
         Self { head: reuse.len(), data: reuse, rows: Vec::with_capacity(256) }
     }
     pub fn push_sample(&mut self, kind: Kind, s: &Sample, bytes: &[u8]) {
-        let short = |t: Ticks| u32::try_from(t.max(0)).unwrap_or(u32::MAX);
-        self.rows.push(Row { kind, key: s.key, size: bytes.len() as u32, pts: s.pts, delay: short(s.pts - s.dts), duration: short(s.duration) });
+        self.rows.push(Row::new(kind, &Sample { size: bytes.len() as u32, ..*s }));
         self.data.extend_from_slice(bytes);
     }
     fn end(&self) -> Option<Ticks> {
@@ -117,32 +120,53 @@ impl Segment {
     }
     /// 目次を付けて、書ける形にする。
     fn seal(mut self) -> Vec<u8> {
-        let table = self.data.len() as u64;
-        for r in &self.rows {
-            self.data.extend_from_slice(&[r.kind as u8, u8::from(r.key), 0, 0]);
-            self.data.extend_from_slice(&r.size.to_le_bytes());
-            self.data.extend_from_slice(&r.pts.to_le_bytes());
-            self.data.extend_from_slice(&r.duration.to_le_bytes());
-            self.data.extend_from_slice(&r.delay.to_le_bytes());
-        }
-        self.data.extend_from_slice(&(self.head as u32).to_le_bytes());
-        self.data.extend_from_slice(&(self.rows.len() as u32).to_le_bytes());
-        self.data.extend_from_slice(&table.to_le_bytes());
-        self.data.extend_from_slice(MAGIC);
+        self.data.extend(index(&self.rows, self.head, self.data.len() as u64));
         let len = self.data.len() as u64;
         self.data[8..16].copy_from_slice(&len.to_le_bytes());
         self.data
     }
-    /// 1つだけのファイルとして書き、ディスクに届くまで待つ。
-    pub fn save(self, path: &Path) -> std::io::Result<()> {
-        let written = File::create(path).and_then(|mut f| {
-            f.write_all(&self.seal())?;
-            f.sync_all()
-        });
-        written.inspect_err(|_| {
-            fs::remove_file(path).ok();
-        })
+}
+
+/// 区間の末尾に付ける目次。`table` は、目次が始まる位置。
+fn index(rows: &[Row], head: usize, table: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rows.len() * ROW + TAIL);
+    for r in rows {
+        out.extend_from_slice(&[r.kind as u8, u8::from(r.key), 0, 0]);
+        out.extend_from_slice(&r.size.to_le_bytes());
+        out.extend_from_slice(&r.pts.to_le_bytes());
+        out.extend_from_slice(&r.duration.to_le_bytes());
+        out.extend_from_slice(&r.delay.to_le_bytes());
     }
+    out.extend_from_slice(&(head as u32).to_le_bytes());
+    out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+    out.extend_from_slice(&table.to_le_bytes());
+    out.extend_from_slice(MAGIC);
+    out
+}
+
+/// `samples` を、1つの区間だけのファイルにする。長くてもメモリに溜めない。ディスクに届くまで待つ。
+pub fn save(path: &Path, format: &Format, sources: &[Source], samples: &[(Kind, Sample)]) -> Result<()> {
+    let empty = Segment::new(format, Vec::new());
+    let (head, mut start) = (empty.head, empty.data);
+    let rows: Vec<Row> = samples.iter().map(|(k, s)| Row::new(*k, s)).collect();
+    let table = head as u64 + rows.iter().map(|r| u64::from(r.size)).sum::<u64>();
+    let end = index(&rows, head, table);
+    start[8..16].copy_from_slice(&(table + end.len() as u64).to_le_bytes());
+    let written = (|| {
+        let mut f = std::io::BufWriter::with_capacity(1 << 20, File::create(path)?);
+        f.write_all(&start)?;
+        let mut b = Vec::new();
+        for (_, s) in samples {
+            b.resize(s.size as usize, 0);
+            sources[s.source as usize].read_exact_at(s.offset, &mut b)?;
+            f.write_all(&b)?;
+        }
+        f.write_all(&end)?;
+        f.into_inner().map_err(std::io::IntoInnerError::into_error)?.sync_all()
+    })();
+    Ok(written.inspect_err(|_| {
+        fs::remove_file(path).ok();
+    })?)
 }
 
 /// `at` から始まる区間の長さ。書きかけや、区間でないものなら `None`。

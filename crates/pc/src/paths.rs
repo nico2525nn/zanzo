@@ -24,6 +24,11 @@ pub fn config() -> Result<Config> {
     use_language(c.as_ref().map_or(Language::Auto, |c| c.language));
     c
 }
+/// 設定ファイルが読めないときに使う、既定の設定。ファイルには触らない。
+pub fn default_config() -> Result<Config> {
+    let home = home()?;
+    Ok(Config::default().placed(&videos().unwrap_or_else(|_| home.clone()), &home))
+}
 /// クリップの置き場所。
 pub fn shelf(c: &Config) -> Result<Shelf> {
     Ok(Shelf { clips: c.clips.clone(), data: home()? })

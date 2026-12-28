@@ -43,7 +43,7 @@ fn p64(b: &mut Vec<u8>, v: u64) {
 fn rescale(t: Ticks, scale: u32) -> i64 {
     let n = i128::from(t) * i128::from(scale);
     let half = i128::from(SECOND / 2);
-    (n + if n >= 0 { half } else { -half }).div_euclid(i128::from(SECOND)) as i64
+    (n + half).div_euclid(i128::from(SECOND)) as i64
 }
 
 /// H.264 の `avc1`。`sps` と `pps` は開始符号なし。

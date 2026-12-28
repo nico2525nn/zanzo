@@ -89,7 +89,7 @@ mod win {
             b.Unlock()?;
             data.resize(size, 0);
             // 4つ目は使われていない。不透明にする
-            data.chunks_exact_mut(4).for_each(|c| c[3] = 255);
+            data.as_chunks_mut::<4>().0.iter_mut().for_each(|c| c[3] = 255);
             Ok(Picture::new(w, h, data))
         }
     }

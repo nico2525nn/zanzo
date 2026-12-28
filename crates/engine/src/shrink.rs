@@ -3,13 +3,14 @@
 //! `zanzo.exe --shrink 元 先 飛ばす長さ 残す長さ 上限バイト` として、別のプロセスで動く。
 
 use crate::encode::{AudioEncoder, CHANNELS, Rate, RATE, Step, VideoEncoder, start_media};
-use crate::gpu::{Converter, Gpu, fit};
+use crate::gpu::{Converter, Gpu};
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::{HSTRING, Interface};
+use zanzo_core::picture::fit;
 use zanzo_core::config::{Codec, Video};
 use zanzo_core::media::{Media, Sample, Track};
 use zanzo_core::shrink::{Plan, plan};

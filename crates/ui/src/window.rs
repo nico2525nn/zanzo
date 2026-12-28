@@ -23,20 +23,20 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
 /// 別のスレッドからの頼みごと。
-pub enum Order {
+pub enum Command {
     /// この場所（ピクセル）に開く。
     Open(RECT),
     Hide,
     Quit,
 }
-static ORDERS: Mutex<Vec<Order>> = Mutex::new(Vec::new());
+static COMMANDS: Mutex<Vec<Command>> = Mutex::new(Vec::new());
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 
 pub fn handle() -> HWND {
     HWND(WINDOW.load(Relaxed) as _)
 }
-pub fn order(o: Order) {
-    ORDERS.lock().unwrap_or_else(|e| e.into_inner()).push(o);
+pub fn command(c: Command) {
+    COMMANDS.lock().unwrap_or_else(|e| e.into_inner()).push(c);
     wake();
 }
 /// 画面のスレッドを起こす。どこから呼んでもよい。
@@ -292,9 +292,13 @@ struct Screen {
     held: Option<Held>,
     focus: Option<String>,
     field: Option<Field>,
+    /// 最後に押した時刻・場所・もの。
+    clicked: Option<(f64, f32, f32, String)>,
     began: Instant,
-    /// 続けて描けなかった回数。
-    failed: u32,
+    /// GPU の用意に失敗したら、この時刻まで待ってからやり直す。
+    retry: f64,
+    /// GPU を使えない間に、CPU で描いたもの。
+    painted: Vec<Item>,
 }
 
 pub fn scene(s: &mut State, ui: &mut Ui, tip: bool) {
@@ -309,14 +313,29 @@ impl Screen {
     fn clock(&self) -> f64 {
         self.began.elapsed().as_secs_f64()
     }
-    /// 描く用意をする。だめなら、次にもう一度試す。
-    fn prepare(&mut self) {
-        match Stage::new(self.hwnd, self.size) {
-            Ok(s) => self.stage = Some(s),
-            Err(e) => {
-                self.failed += 1;
-                zanzo_pc::log("ui", &format!("GPU: {e:#}"));
+    /// 描く用意をする。使えなくなったものは作り直し、だめなら少し待ってからまた試す。
+    fn prepare(&mut self, s: &mut State) {
+        let clock = self.clock();
+        if clock < self.retry || !gpu::is_warm() {
+            return;
+        }
+        let mut failed = Ok(());
+        if let Some(r) = s.reel.as_mut().filter(|r| !r.player.is_current()) {
+            zanzo_pc::log("ui", "the GPU was reset; starting the player again");
+            failed = r.restart(r.voice);
+            // すぐまただめになっても、続けて作り直さない
+            self.retry = clock + 1.0;
+        }
+        if self.stage.as_ref().is_none_or(|x| !x.is_current()) {
+            self.stage = None;
+            match Stage::new(self.hwnd, self.size) {
+                Ok(x) => (self.stage, self.painted) = (Some(x), Vec::new()),
+                Err(e) => failed = Err(e),
             }
+        }
+        if let Err(e) = failed {
+            zanzo_pc::log("ui", &format!("GPU: {e:#}"));
+            self.retry = clock + 1.0;
         }
     }
     fn scale(&self) -> f32 {
@@ -364,7 +383,12 @@ impl Screen {
                 let (x, y) = (x / k, y / k);
                 (self.mouse, self.focus) = (Some((x, y)), None);
                 self.hovered = f64::INFINITY;
-                self.held = self.hit(x, y).filter(|h| !matches!(h.does, Does::Nothing)).map(|h| Held { hit: h.clone(), over: true });
+                let Some(hit) = self.hit(x, y).filter(|h| !matches!(h.does, Does::Nothing)).cloned() else { return };
+                if self.is_accident(&hit, x, y) {
+                    return;
+                }
+                self.clicked = Some((self.clock(), x, y, hit.key.clone()));
+                self.held = Some(Held { hit, over: true });
                 if let Some(h) = &self.held {
                     Self::drag(s, h, Phase::Down, x, y);
                 }
@@ -429,6 +453,14 @@ impl Screen {
         crate::on_key(s, &p);
     }
 
+    /// 素早く2回押した間に、同じ場所のボタンが別のものに変わっていたら、2回目は押したことにしない。
+    /// 「消す」の確認や、詰まった一覧の次の行を、うっかり押さないように。
+    fn is_accident(&self, hit: &Hit, x: f32, y: f32) -> bool {
+        let Some((at, cx, cy, key)) = &self.clicked else { return false };
+        let soon = self.clock() - at < f64::from(unsafe { GetDoubleClickTime() }) / 1000.0;
+        soon && matches!(hit.does, Does::Press(_)) && *key != hit.key && (x - cx).abs() < 8.0 && (y - cy).abs() < 8.0
+    }
+
     /// Tab で、次の（前の）押せるものへ移る。
     fn walk(&mut self, s: &mut State, back: bool) {
         let all: Vec<&Hit> = self.hits.iter().filter(|h| matches!(h.does, Does::Press(_))).collect();
@@ -454,9 +486,6 @@ impl Screen {
 
     /// 中身を描いてから、窓を見せる。
     fn reveal(&mut self, s: &mut State) {
-        if crate::pc::TRIAL {
-            return;
-        }
         let hwnd = self.hwnd;
         let cloak = |on: bool| {
             let on = windows::core::BOOL::from(on);
@@ -464,15 +493,11 @@ impl Screen {
         };
         // 見えていない窓には描いておけない。出してから、描き終わるまで隠しておく
         cloak(true);
-        let _ = unsafe { ShowWindow(self.hwnd, SW_SHOW) };
-        if gpu::is_warm() {
-            self.prepare();
-            self.draw(s);
-        } else {
-            let (items, ..) = self.build(s, self.clock());
-            let r = Brush::new().and_then(|b| b.paint(&self.fonts, &items, self.scale(), self.hwnd, self.size));
-            r.unwrap_or_else(|e| zanzo_pc::log("ui", &format!("first picture: {e:#}")));
+        if !crate::pc::TRIAL {
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
         }
+        self.prepare(s);
+        self.draw(s);
         cloak(false);
     }
 
@@ -486,32 +511,25 @@ impl Screen {
         }
         let (items, above, video) = built;
         let scale = self.scale();
-        let Some(stage) = &mut self.stage else { return };
-        let video = s.reel.as_ref().and_then(|r| Some((&r.player, video?)));
-        let lost = video.as_ref().is_some_and(|v| v.0.is_lost()) || gpu::is_lost();
-        match stage.show(&self.fonts, items, above, video, scale) {
-            Ok(()) if !lost => self.failed = 0,
-            r => {
-                self.failed += 1;
-                zanzo_pc::log("ui", &format!("drawing: {}", r.err().map_or("the GPU was reset".into(), |e| format!("{e:#}"))));
-                self.stage = None;
-                // 装置ごと作り直すので、再生も始めから
-                if lost {
-                    s.covers.clear();
-                    match s.saved().cloned() {
-                        Some(c) => {
-                            s.reel = None;
-                            work::open_clip(s, c);
-                        }
-                        None if s.reel.is_some() => {
-                            let page = s.page;
-                            work::live(s);
-                            s.page = page;
-                        }
-                        None => {}
-                    }
-                }
+        let r = match &mut self.stage {
+            Some(stage) => {
+                let video = s.reel.as_ref().and_then(|r| Some((&r.player, video?)));
+                stage.show(&self.fonts, items, above, video, scale)
             }
+            // 最初の1枚は、GPU の用意を待たない。GPU が使えなくても、映像以外は動く
+            None => {
+                let items = [items, above].concat();
+                if items == self.painted {
+                    return;
+                }
+                let r = Brush::new().and_then(|b| b.paint(&self.fonts, &items, scale, self.hwnd, self.size));
+                self.painted = items;
+                r
+            }
+        };
+        if let Err(e) = r {
+            zanzo_pc::log("ui", &format!("drawing: {e:#}"));
+            (self.stage, self.retry) = (None, clock + 0.3);
         }
     }
     fn build(&mut self, s: &mut State, clock: f64) -> (Vec<Item>, Vec<Item>, Option<Rect>) {
@@ -523,12 +541,12 @@ impl Screen {
         let tip = self.held.is_none() && clock - self.hovered >= PATIENCE;
         scene(s, &mut ui, tip);
         self.hits = ui.hits;
-        access::update(&self.hits, scale);
+        access::update(self.hwnd, &self.hits, scale, self.focus.as_deref(), s.note.as_ref().map(|n| &*n.text));
         (ui.items, ui.above, ui.video)
     }
 
     /// 名前の入力欄を、状態に合わせて出し入れする。
-    fn mind_field(&mut self, s: &mut State) {
+    fn sync_field(&mut self, s: &mut State) {
         match (&s.naming, &self.field) {
             (Some(name), None) => match Field::open(self.hwnd, self.scale(), name) {
                 Ok(f) => self.field = Some(f),
@@ -540,6 +558,81 @@ impl Screen {
             (None, Some(_)) => self.field = None,
             _ => {}
         }
+    }
+
+    /// 届いた知らせを、全部受け取る。
+    fn pump(&self) {
+        let mut m = MSG::default();
+        while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+            // 入力欄で決定・取り消しを押した。変換中の Enter は、別のキーとして届くので混ざらない
+            if let (Some(f), WM_KEYDOWN) = (&self.field, m.message)
+                && m.hwnd == f.edit
+                && let Some(h) = match VIRTUAL_KEY(m.wParam.0 as u16) {
+                    VK_RETURN | VK_TAB => Some(Happened::Named),
+                    VK_ESCAPE => Some(Happened::Unnamed),
+                    _ => None,
+                }
+            {
+                tell(h);
+                continue;
+            }
+            unsafe {
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
+    }
+
+    fn open(&mut self, s: &mut State, r: RECT) {
+        self.size = (r.right - r.left, r.bottom - r.top);
+        unsafe { SetWindowPos(self.hwnd, Some(HWND_TOPMOST), r.left, r.top, self.size.0, self.size.1, SWP_NOACTIVATE) }.ok();
+        (self.mouse, self.hover, self.held, self.focus, self.clicked) = (None, None, None, None, None);
+        (self.stage, self.painted, self.retry) = (None, Vec::new(), 0.0);
+        self.motion.forget();
+        self.reveal(s);
+    }
+
+    fn hide(&mut self, s: &mut State) {
+        s.naming = None;
+        self.field = None;
+        let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        // 閉じている間は、GPU のメモリを使わない
+        (self.stage, self.size) = (None, (0, 0));
+        gpu::trim();
+    }
+
+    /// 1回分を進めて描き、次に動くまでの秒数を返す。0 なら、次の画面の更新まで。
+    fn step(&mut self, s: &mut State) -> f64 {
+        let clock = self.clock();
+        let mut wait = crate::poll(s, clock);
+        if self.size.0 == 0 {
+            return wait;
+        }
+        self.prepare(s);
+        self.sync_field(s);
+        let moving = s.library.step(clock) | s.settings.step(clock);
+        self.draw(s);
+        // 描いて初めて、どの絵が見えているかが分かる
+        work::covers(s);
+        if moving || self.motion.moving {
+            return 0.0;
+        }
+        let mut until = |at: f64| {
+            if at > clock {
+                wait = wait.min(at - clock);
+            }
+        };
+        if self.stage.is_none() || s.reel.as_ref().is_some_and(|r| !r.player.is_current()) {
+            until(self.retry);
+        }
+        if self.hover.is_some() {
+            until(self.hovered + PATIENCE);
+        }
+        // 送る棒を消す
+        if s.page != Page::Edit {
+            until(s.library.moved.max(s.settings.moved) + 0.95);
+        }
+        wait
     }
 }
 
@@ -558,96 +651,45 @@ pub fn run(hwnd: HWND, mut s: State) -> Result<()> {
         held: None,
         focus: None,
         field: None,
+        clicked: None,
         began: Instant::now(),
-        failed: 0,
+        retry: 0.0,
+        painted: Vec::new(),
     };
-    let mut m = MSG::default();
     loop {
-        while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
-            // 入力欄で決定・取り消しを押した。変換中の Enter は、別のキーとして届くので混ざらない
-            if let (Some(f), WM_KEYDOWN) = (&screen.field, m.message)
-                && m.hwnd == f.edit
-                && let Some(h) = match VIRTUAL_KEY(m.wParam.0 as u16) {
-                    VK_RETURN | VK_TAB => Some(Happened::Named),
-                    VK_ESCAPE => Some(Happened::Unnamed),
-                    _ => None,
-                }
-            {
-                tell(h);
-                continue;
-            }
-            unsafe {
-                let _ = TranslateMessage(&m);
-                DispatchMessageW(&m);
-            }
-        }
+        screen.pump();
         work::collect(&mut s);
-        for o in std::mem::take(&mut *ORDERS.lock().unwrap_or_else(|e| e.into_inner())) {
-            match o {
-                Order::Open(r) => {
-                    let size = (r.right - r.left, r.bottom - r.top);
-                    unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), r.left, r.top, size.0, size.1, SWP_NOACTIVATE) }.ok();
-                    (screen.size, screen.failed, screen.stage) = (size, 0, None);
-                    (screen.mouse, screen.hover, screen.held, screen.focus) = (None, None, None, None);
-                    screen.motion.forget();
-                    screen.reveal(&mut s);
-                }
-                Order::Hide => {
-                    s.naming = None;
-                    screen.field = None;
-                    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-                    // 閉じている間は、GPU のメモリを使わない
-                    (screen.stage, screen.size) = (None, (0, 0));
-                    gpu::trim();
-                }
-                Order::Quit => return Ok(()),
+        for c in std::mem::take(&mut *COMMANDS.lock().unwrap_or_else(|e| e.into_inner())) {
+            match c {
+                Command::Open(r) => screen.open(&mut s, r),
+                Command::Hide => screen.hide(&mut s),
+                Command::Quit => return Ok(()),
             }
         }
-        let open = screen.size.0 > 0;
         for h in HAPPENED.take() {
             // 閉じる直前の操作を、閉じた後に行わない
-            if open {
+            if screen.size.0 > 0 {
                 screen.handle(&mut s, h);
             }
         }
-        let clock = screen.clock();
-        let mut wait = crate::poll(&mut s, clock);
-        let mut moving = false;
-        if open {
-            // 描けなくなったら、間を空けて作り直す
-            if screen.stage.is_none() && gpu::is_warm() && screen.failed < 20 {
-                screen.prepare();
-                wait = wait.min(0.3);
-            }
-            screen.mind_field(&mut s);
-            moving = s.library.step(clock) | s.settings.step(clock);
-            screen.draw(&mut s);
-            moving |= screen.motion.moving;
-            // 絵が足りなければ、描いた後で分かった範囲の分を頼む
-            work::covers(&mut s);
-            let tip = PATIENCE - (clock - screen.hovered);
-            if tip > 0.0 && screen.hover.is_some() {
-                wait = wait.min(tip);
-            }
-            // 送る棒を消す
-            let bar = 0.95 - (clock - s.library.moved.max(s.settings.moved));
-            if bar > 0.0 && s.page != Page::Edit {
-                wait = wait.min(bar);
-            }
+        let wait = screen.step(&mut s);
+        if HAPPENED.with_borrow(Vec::is_empty) {
+            rest(wait);
         }
-        if !HAPPENED.with_borrow(Vec::is_empty) {
-            continue;
-        }
-        if moving {
-            let at = Instant::now();
-            unsafe { DwmFlush() }.ok();
-            // 待たずに返ってくる環境で、回り続けない
-            if at.elapsed().as_millis() < 2 {
-                std::thread::sleep(std::time::Duration::from_millis(8));
-            }
-            continue;
-        }
-        let ms = if wait.is_finite() { (wait.max(0.0) * 1000.0).ceil() as u32 } else { u32::MAX };
-        unsafe { MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
     }
+}
+
+/// 何か届くまで、長くても `wait` 秒待つ。
+fn rest(wait: f64) {
+    if wait <= 0.0 {
+        let at = Instant::now();
+        unsafe { DwmFlush() }.ok();
+        // 待たずに返ってくる環境で、回り続けない
+        if at.elapsed().as_millis() < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        return;
+    }
+    let ms = if wait.is_finite() { (wait * 1000.0).ceil() as u32 } else { u32::MAX };
+    unsafe { MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
 }

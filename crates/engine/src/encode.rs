@@ -154,7 +154,7 @@ impl VideoEncoder {
 
             let codec = mft.cast::<ICodecAPI>().ok();
             let set = |id: &GUID, x: VARIANT| codec.as_ref().is_some_and(|c| c.SetValue(id, &x).inspect_err(|e| crate::log(&format!("encoder setting {id:?}: {e}"))).is_ok());
-            // 画質を基準に、上限だけを決める。動きが少なければ小さくなる
+            // 平均と上限を決める。動きが少なければ小さくなる
             set(&CODECAPI_AVEncCommonRateControlMode, number(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32));
             set(&CODECAPI_AVEncCommonMeanBitRate, number(rate.mean));
             set(&CODECAPI_AVEncCommonMaxBitRate, number(rate.max));

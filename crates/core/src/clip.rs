@@ -8,17 +8,20 @@
 //!
 //! 同じデータを2か所に置かない。切り直すと、2つのファイルの間でコマを移し替える。
 
-use crate::db::{Db, Row, Value};
+use crate::db::{Broken, Db, Row, Value};
 use crate::lang::tr;
 use crate::media::{Media, Sample, Source, Track};
-use crate::ring::{self, Format, Kind, Segment};
+use crate::ring::{self, Format, Kind};
 use crate::{Ticks, mp4};
 use anyhow::{Context, Result, ensure};
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+/// 表の形の番号。列を変えたら増やし、古い一覧を直してから使う。
+const VERSION: i64 = 1;
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS clips (
     id TEXT PRIMARY KEY,
@@ -114,13 +117,22 @@ pub struct Shelf {
 
 impl Shelf {
     fn db(&self, create: bool) -> Result<Db> {
-        Db::open(&self.data.join("clips.db"), create).context(tr("Cannot read the list of clips", "クリップの一覧を読めません"))
+        let words = tr("Cannot read the list of clips", "クリップの一覧を読めません");
+        let db = Db::open(&self.data.join("clips.db"), create).context(words)?;
+        let version = db.rows("PRAGMA user_version", &[], |r| r.int(0)).context(words)?;
+        ensure!(version.first().is_none_or(|v| *v <= VERSION), "{}", tr("This list of clips was made by a newer Zanzo", "クリップの一覧が、新しい Zanzo のものです"));
+        Ok(db)
     }
     /// クリップを書き換える間の鍵。別のプロセスや、作業中の一覧表示と行き違わないようにする。
     fn lock(&self) -> Result<File> {
         fs::create_dir_all(&self.data)?;
         let f = File::create(self.data.join("clips.lock"))?;
-        f.lock()?;
+        // 抜けたドライブなどで固まった仕事に、付き合い続けない
+        let started = Instant::now();
+        while f.try_lock().is_err() {
+            ensure!(started.elapsed() < Duration::from_secs(60), "{}", tr("Another save is still running", "前の保存がまだ終わっていません"));
+            std::thread::sleep(Duration::from_millis(20));
+        }
         Ok(f)
     }
 }
@@ -314,9 +326,18 @@ impl Clip {
     }
     /// 途中で失敗したら、何も変わらない。
     fn store(&self) -> Result<()> {
-        let db = self.shelf.db(true)?;
+        let db = self.shelf.db(true).or_else(|e| {
+            // 一覧が壊れても、保存は続けられるようにする。壊れたものは、名前を変えて残す
+            if e.downcast_ref::<Broken>().is_none() {
+                return Err(e);
+            }
+            let (list, now) = (self.shelf.data.join("clips.db"), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
+            crate::replace(&list, &list.with_extension(format!("broken-{now}.db")))?;
+            self.shelf.db(true)
+        })?;
         db.exec("BEGIN IMMEDIATE")?;
         db.exec(TABLES)?;
+        db.exec(&format!("PRAGMA user_version = {VERSION}"))?;
         let (i, f, id) = (&self.info, &self.info.format, &self.id);
         let folder = Value::Text(self.shelf.clips.to_str().context("unreadable path")?);
         // 同じ場所の古い行は、もう MP4 がないもの（ごみ箱から戻せるように残してある）
@@ -384,7 +405,10 @@ impl Clip {
         mp4::open(Arc::new(crate::patient(|| File::open(&path))?)).context(tr("The saved file could not be read back", "保存したファイルを読み直せません"))?;
         self.info.cut = next;
         self.info.pending = None;
-        self.store()?;
+        // もう動画は入れ替わっている。記録だけができなくても、次に開いたとき、先に書いた予定から分かる。前の余白も、それまで残す
+        if self.store().is_err() {
+            return Ok(());
+        }
         if let Some(old) = old {
             self.discard(&old);
         }
@@ -400,7 +424,12 @@ impl Clip {
             m.voiced = m.audio.take();
         }
         let Some(margin) = self.margin() else { return Ok(m) };
-        let file: Source = Arc::new(File::open(margin).context(tr("The spare footage is missing", "余白のファイルがありません"))?);
+        let file: Source = match crate::patient(|| File::open(&margin)) {
+            Ok(f) => Arc::new(f),
+            // 余白だけを消したか、動画だけを移した。広げられないだけで、見ることも短くすることもできる
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(m),
+            Err(e) => return Err(e).context(tr("Cannot read the spare footage", "余白のファイルを読めません")),
+        };
         merge(m, ring::raw(&file)?, file, &self.info.format)
     }
 
@@ -420,18 +449,6 @@ impl Clip {
         Self::create(&self.shelf, New { media: &all, format: &self.info.format, name: name.into(), from, to, voice, marks, origin, note: None })
     }
 
-    /// 余白を捨てて容量を空ける。以後、外側には広げられない。
-    pub fn drop_margin(&mut self) -> Result<()> {
-        let _lock = self.shelf.lock()?;
-        self.refresh()?;
-        if let Some(m) = self.margin() {
-            self.info.cut.margin = None;
-            self.store()?;
-            self.discard(&m);
-        }
-        Ok(())
-    }
-
     pub fn rename(&mut self, name: &str) -> Result<()> {
         let _lock = self.shelf.lock()?;
         self.refresh()?;
@@ -440,7 +457,9 @@ impl Clip {
         if file == self.info.file {
             return Ok(());
         }
-        ensure!(!self.shelf.clips.join(&file).exists(), "{}", tr("A clip with that name already exists", "同じ名前のクリップがあります"));
+        // 大文字と小文字だけの違いなら、見つかるのは自分自身
+        let same = file.to_lowercase() == self.info.file.to_lowercase();
+        ensure!(same || !self.shelf.clips.join(&file).exists(), "{}", tr("A clip with that name already exists", "同じ名前のクリップがあります"));
         let before = self.path();
         (self.info.name, self.info.file) = (name, file);
         crate::replace(&before, &self.path())?;
@@ -455,16 +474,24 @@ impl Clip {
         [Some(self.path()), self.margin()].into_iter().flatten().filter(|p| p.exists()).collect()
     }
 
-    /// 入れ替えの途中なら、MP4 の大きさを見て、新旧どちらになっているかを決める。
-    fn choose(&mut self) -> Option<Cut> {
-        let p = self.info.pending.take()?;
-        let done = File::open(self.path()).is_ok_and(|f| f.metadata().is_ok_and(|m| m.len() == p.size) && mp4::has_mark(&f, p.mark));
-        Some(if done { std::mem::replace(&mut self.info.cut, p) } else { p })
+    /// 入れ替えの途中なら、MP4 を見て、新旧どちらになっているかを決め、要らないほうを返す。
+    ///
+    /// ドライブが外れているなどで MP4 を見られなければ、何も決めない。決めつけて片付けると、使っているほうの余白まで失う。
+    fn choose(&mut self) -> Result<Option<Cut>> {
+        let Some(p) = &self.info.pending else { return Ok(None) };
+        let done = match File::open(self.path()).and_then(|f| Ok((f.metadata()?.len(), f))) {
+            Ok((size, f)) => size == p.size && mp4::has_mark(&f, p.mark),
+            // 最初の保存の途中で、場所取りのファイルを消された
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.info.cut.size == 0 && self.shelf.clips.exists() => false,
+            Err(e) => return Err(e).context(tr("The clip file cannot be read", "クリップのファイルを読めません")),
+        };
+        let p = self.info.pending.take().expect("checked");
+        Ok(Some(if done { std::mem::replace(&mut self.info.cut, p) } else { p }))
     }
 
     /// 前に途中で落ちていたら、どちらか一方にそろえる。鍵を持っているときだけ呼ぶ。
     fn settle(&mut self) -> Result<()> {
-        let Some(stale) = self.choose() else { return Ok(()) };
+        let Some(stale) = self.choose()? else { return Ok(()) };
         if self.info.cut.size == 0 {
             // 最初の保存の途中で落ちた。場所取りの空のファイルだけを消す
             if fs::metadata(self.path()).is_ok_and(|m| m.len() == 0) {
@@ -484,16 +511,23 @@ impl Clip {
     }
 }
 
+/// 一覧ができているか。最初の1本を保存している最中は、ファイルがあっても、まだ表がない。
+fn has_list(shelf: &Shelf) -> Result<bool> {
+    Ok(shelf.data.join("clips.db").exists() && !shelf.db(false)?.rows("SELECT 1 FROM sqlite_master WHERE name = 'clips'", &[], |_| ())?.is_empty())
+}
 fn load_all(shelf: &Shelf) -> Result<Vec<Clip>> {
-    if !shelf.data.join("clips.db").exists() {
+    if !has_list(shelf)? {
         return Ok(Vec::new());
     }
-    let db = shelf.db(false)?;
-    // 最初の1本を保存している最中は、まだ表がない
-    if db.rows("SELECT 1 FROM sqlite_master WHERE name = 'clips'", &[], |_| ())?.is_empty() {
-        return Ok(Vec::new());
+    shelf.db(false)?.rows(LOAD, &[], |r| Clip::read(shelf, r))
+}
+
+/// これまでに取り込んだもの。消したクリップの分も含む。
+pub fn origins(shelf: &Shelf) -> Result<std::collections::HashSet<String>> {
+    if !has_list(shelf)? {
+        return Ok(Default::default());
     }
-    db.rows(LOAD, &[], |r| Clip::read(shelf, r))
+    Ok(shelf.db(false)?.rows("SELECT origin FROM clips WHERE origin IS NOT NULL", &[], |r| r.text(0))?.into_iter().collect())
 }
 
 /// 前に途中で落ちた跡を片付ける。誰かが作業中なら何もしない。
@@ -515,7 +549,7 @@ pub fn list(shelf: &Shelf) -> Result<Vec<Clip>> {
             if !c.path().exists() {
                 c.shelf.clips.clone_from(&shelf.clips);
             }
-            c.choose();
+            c.choose().ok();
             (c.info.cut.size > 0 && c.path().exists()).then_some(c)
         })
         .collect();
@@ -547,16 +581,9 @@ fn write_margin(all: &Media, shown: &Media, voice: bool, format: &Format, path: 
         return Ok(false);
     }
     rows.sort_by_key(|(_, s)| s.dts);
-    let mut seg = Segment::new(format, Vec::new());
-    let mut buf = Vec::new();
-    for (kind, s) in rows {
-        buf.resize(s.size as usize, 0);
-        all.sources[s.source as usize].read_exact_at(s.offset, &mut buf).context("could not read the spare footage")?;
-        seg.push_sample(kind, &s, &buf);
-    }
     fs::create_dir_all(path.parent().expect("in a folder")).context(tr("Cannot write to the clips folder", "保存先に書けません"))?;
     // 切り直しでは、ここにしかないコマがある。元を消す前に、ディスクへ届くまで待つ
-    seg.save(path)?;
+    ring::save(path, format, &all.sources, &rows).context(tr("Cannot save the spare footage", "余白を保存できません"))?;
     Ok(true)
 }
 

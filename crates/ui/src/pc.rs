@@ -3,31 +3,24 @@
 #[cfg(windows)]
 pub use win::*;
 
-/// 検査用の版か。でたらめに操作するので、画面の外のものには触らず、音も出さない。
+/// 検査用の版か。窓も音も出さない。
 pub const TRIAL: bool = cfg!(feature = "snap");
 
 #[cfg(windows)]
 mod win {
-    use super::TRIAL;
-    use crate::state::{Guest, State};
+    use crate::state::{Front, State};
     use crate::view::PANEL;
     use crate::window as screen;
     use crate::work;
-    use anyhow::{Result, ensure};
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
     use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, RECT};
     use windows::Win32::Graphics::Gdi::HMONITOR;
-    use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-    use windows::Win32::UI::Shell::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
-    use windows::core::{HSTRING, PCWSTR, w};
-    use zanzo_core::lang::tr;
+    use windows::core::w;
     use zanzo_core::protocol::{Event, Request};
     use zanzo_pc::link::{Line, ask};
     use zanzo_pc::{games, window};
@@ -98,7 +91,7 @@ mod win {
                 let Some(o) = missed else { break };
                 tx.send(o).ok();
             }
-            screen::order(screen::Order::Quit);
+            screen::command(screen::Command::Quit);
             // 映像の後始末で止まることがあっても、居座らない
             std::thread::sleep(Duration::from_secs(2));
             std::process::exit(0);
@@ -187,7 +180,10 @@ mod win {
         let waited = began.elapsed();
         let monitor = window::monitor(game);
         let full = window::full(game);
-        let guest = window::owner(game).filter(|_| window::big(game)).map(|path| Guest { name: games::call(&path, &window::title(game)), path, full });
+        let front = window::owner(game).filter(|p| window::big(game) && !SHELL.iter().any(|x| p.to_ascii_lowercase().ends_with(x))).map(|path| {
+            let known = games::known(&path);
+            Front { store: known.is_some(), name: known.unwrap_or_else(|| games::call(&path, &window::title(game))), path, full }
+        });
         work::post(move |s: &mut State| {
             s.release();
             s.shown = true;
@@ -196,20 +192,15 @@ mod win {
             }
             work::forget_accepted();
             s.configure(zanzo_pc::paths::config());
-            let guest = guest.filter(|g| !SHELL.iter().any(|x| g.path.to_ascii_lowercase().ends_with(x)));
-            let found = guest.as_ref().and_then(|g| games::find(&s.config, &g.path));
-            (s.guest, s.playing) = match (guest, found) {
-                (Some(g), Some(name)) => (None, s.config.game(&g.path).is_none().then_some(Guest { name, ..g })),
-                (g, _) => (g, None),
-            };
+            s.front = front;
             work::live(s);
         });
         let hwnd = screen::handle();
         let focus = || {
             let _ = unsafe { SetForegroundWindow(hwnd) };
         };
-        screen::order(screen::Order::Open(panel(monitor)));
-        // 初めての起動では、窓ができるまでに時間がかかる。窓が出た後は、長く待たない。
+        screen::command(screen::Command::Open(panel(monitor)));
+        // 初めての起動では、書体の用意などで少しかかる。窓が出た後は、長く待たない。
         // キーがゲームに届いたまま、視界だけをふさぐことになる
         until(Duration::from_secs(5), || unsafe { IsWindowVisible(hwnd) }.as_bool());
         focus();
@@ -235,7 +226,7 @@ mod win {
                 zanzo_pc::log("ui", "could not give the foreground back to the game");
             }
         }
-        screen::order(screen::Order::Hide);
+        screen::command(screen::Command::Hide);
         work::post(|s: &mut State| {
             s.release();
             s.shown = false;
@@ -252,12 +243,24 @@ mod win {
         let (left, top) = (r.left + (w - width) / 2, r.top + (h - height) / 2);
         RECT { left, top, right: left + width, bottom: top + height }
     }
+}
+
+/// Zanzo の外にあるものを動かす操作。
+#[cfg(all(windows, not(feature = "snap")))]
+mod outside {
+    use crate::window::handle;
+    use anyhow::{Result, ensure};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
+    use windows::Win32::UI::Shell::*;
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    use windows::core::{HSTRING, PCWSTR};
+    use zanzo_core::lang::tr;
+    pub use zanzo_pc::share::copy;
 
     /// フォルダーを選ぶ、Windows 標準の窓を出す。
     pub fn pick_folder(now: &Path) -> Result<Option<PathBuf>> {
-        if TRIAL {
-            return Ok(None);
-        }
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok();
             let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
@@ -276,18 +279,17 @@ mod win {
     }
 
     pub fn trash(files: &[PathBuf]) -> Result<()> {
-        ensure!(!TRIAL, "trial");
         let mut from: Vec<u16> = files.iter().flat_map(|p| p.as_os_str().encode_wide().chain([0])).collect();
         from.push(0);
-        let flags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
-        let mut op = SHFILEOPSTRUCTW { wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()), fFlags: flags.0 as u16, ..Default::default() };
+        // ごみ箱のない場所では、完全に消えてしまう。そのときだけは Windows に確かめてもらう
+        let flags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING;
+        let mut op = SHFILEOPSTRUCTW { hwnd: handle(), wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()), fFlags: flags.0 as u16, ..Default::default() };
         let r = unsafe { SHFileOperationW(&mut op) };
         ensure!(r == 0 && !op.fAnyOperationsAborted.as_bool(), "{} ({r:#x})", tr("Could not move it to the Recycle Bin", "ごみ箱に移せませんでした"));
         Ok(())
     }
 
     pub fn reveal(path: &Path) -> Result<()> {
-        ensure!(!TRIAL, "trial");
         use std::os::windows::process::CommandExt;
         if path.is_dir() {
             std::process::Command::new("explorer").arg(path).spawn()?;
@@ -295,25 +297,36 @@ mod win {
             std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn()?;
         }
         Ok(())
-    }
-}
+    }}
+#[cfg(all(windows, not(feature = "snap")))]
+pub use outside::*;
 
-/// Windows の外では、自動試験をするだけ。
-#[cfg(not(windows))]
-mod other {
-    use anyhow::{Result, bail};
+/// 検査ではでたらめに押すので、利用者のごみ箱やクリップボードには触らない。
+#[cfg(any(not(windows), feature = "snap"))]
+mod outside {
+    use anyhow::Result;
     use std::path::{Path, PathBuf};
-    pub fn close() {}
-    pub fn wake() {}
-    pub fn trash(_: &[PathBuf]) -> Result<()> {
-        bail!("Windows only")
+    pub fn trash(files: &[PathBuf]) -> Result<()> {
+        Ok(files.iter().try_for_each(std::fs::remove_file)?)
     }
     pub fn reveal(_: &Path) -> Result<()> {
-        bail!("Windows only")
+        Ok(())
     }
     pub fn pick_folder(_: &Path) -> Result<Option<PathBuf>> {
         Ok(None)
     }
+    pub fn copy(_: &Path) -> Result<()> {
+        Ok(())
+    }
+}
+#[cfg(any(not(windows), feature = "snap"))]
+pub use outside::*;
+
+/// Windows の外では、自動試験をするだけ。
+#[cfg(not(windows))]
+mod other {
+    pub fn close() {}
+    pub fn wake() {}
 }
 #[cfg(not(windows))]
 pub use other::*;

@@ -63,7 +63,7 @@ pub struct Video {
     pub fps: u32,
     /// 上限（Mbps）。動きが少なければ、これより減る。
     pub max_mbps: u32,
-    /// 小さいほど高画質（18〜34）。
+    /// 小さいほど高画質（12〜40）。16〜32 の間で、平均の大きさが変わる。
     pub quality: u32,
     pub codec: Codec,
 }
@@ -173,7 +173,7 @@ impl Default for Video {
 }
 impl Default for Audio {
     fn default() -> Self {
-        Self { enabled: true, only_game: false, mic: false, voice: true, kbps: 160 }
+        Self { enabled: true, only_game: true, mic: false, voice: true, kbps: 160 }
     }
 }
 impl Default for Overlay {
@@ -185,7 +185,7 @@ impl Default for Overlay {
 impl Config {
     /// 読む。無ければ既定値で作る。
     pub fn load(path: &Path, videos: &Path, data: &Path) -> Result<Self> {
-        let mut c: Self = match std::fs::read_to_string(path) {
+        let c: Self = match std::fs::read_to_string(path) {
             Ok(s) => toml::from_str(s.trim_start_matches('\u{feff}')).with_context(|| format!("{}: {}", tr("Cannot read the settings", "設定を読めません"), path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let c = Self::default();
@@ -194,13 +194,19 @@ impl Config {
             }
             Err(e) => return Err(e.into()),
         };
+        Ok(c.placed(videos, data))
+    }
+
+    /// 決めていない置き場所を、既定の場所にする。
+    pub fn placed(mut self, videos: &Path, data: &Path) -> Self {
+        let c = &mut self;
         if c.clips.as_os_str().is_empty() {
             c.clips = videos.join("Zanzo");
         }
         if c.buffer.as_os_str().is_empty() {
             c.buffer = data.join("buffer");
         }
-        Ok(c.checked())
+        self.checked()
     }
 
     /// 範囲外の値を直す。
@@ -222,8 +228,15 @@ impl Config {
         }
         // 録画側と画面側が同時に書いても、互いの途中のファイルを取り合わない
         let part = path.with_extension(format!("{}.part", std::process::id()));
-        std::fs::write(&part, toml::to_string_pretty(self)?)?;
-        Ok(crate::replace(&part, path)?)
+        // 置き換えた直後に電源が切れても、空のファイルが残らないようにする
+        let written = std::fs::File::create(&part).and_then(|mut f| {
+            std::io::Write::write_all(&mut f, toml::to_string_pretty(self).map_err(std::io::Error::other)?.as_bytes())?;
+            f.sync_all()
+        });
+        written.and_then(|()| crate::replace(&part, path)).inspect_err(|_| {
+            std::fs::remove_file(&part).ok();
+        })?;
+        Ok(())
     }
 
     pub fn keep(&self) -> Ticks {

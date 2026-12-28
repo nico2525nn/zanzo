@@ -12,7 +12,8 @@ use zanzo_core::media::Media;
 use zanzo_core::protocol::Status;
 use zanzo_core::steam::Tally;
 use zanzo_core::ring::Format;
-use zanzo_core::{SECOND, Ticks, mp4, to_secs};
+use zanzo_core::lang::tr;
+use zanzo_core::{SECOND, Ticks, mp4, tf, to_secs};
 
 /// 帯をドラッグしているもの。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -75,7 +76,7 @@ pub struct Reel {
     pub saved: Option<Saved>,
 }
 
-/// リプレイから保存した範囲と、できたファイル。
+/// リプレイから保存した範囲。
 pub struct Saved {
     pub from: Ticks,
     pub to: Ticks,
@@ -106,8 +107,8 @@ impl Reel {
         r.seek(r.from, true);
         Ok(r)
     }
-    /// 自分の声を入れる・抜く。聞こえる音も、すぐ変える。
-    pub fn set_voice(&mut self, voice: bool) -> anyhow::Result<()> {
+    /// 再生部品を作り直す。`voice` は、自分の声を入れるか。位置も、再生中かも、そのまま。
+    pub fn restart(&mut self, voice: bool) -> anyhow::Result<()> {
         let (at, playing, muted) = (self.now(), self.player.is_playing(), self.player.muted());
         let player = play(&self.media, voice)?;
         player.set_muted(muted);
@@ -306,7 +307,8 @@ impl Reel {
             Origin::Saved(_) => clock_text(t - self.from, fraction),
         }
     }
-    fn key(&self) -> String {
+    /// どの録画・クリップか。
+    pub fn key(&self) -> String {
         match &self.origin {
             Origin::Live => format!("live {}", self.sessions.this),
             Origin::Saved(c) => c.id.clone(),
@@ -380,21 +382,32 @@ pub struct Import {
     pub scanned: bool,
 }
 
-/// 録画の対象に入っていない、前面のプログラム。
+/// Zanzo を開いたときに、前面にあったプログラム。
 #[derive(Clone)]
-pub struct Guest {
+pub struct Front {
     /// 実行ファイルの場所。
     pub path: String,
     pub name: String,
     /// 画面いっぱいに出ている。ゲームの見込みが高い。
     pub full: bool,
+    /// Steam・Epic・Riot のゲーム。
+    pub store: bool,
 }
 
-/// 待っている仕事。
+/// 前面のプログラムを、録るかどうか。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Busy {
-    Load,
-    Save,
+pub enum Standing {
+    /// 録る対象に入っていない。
+    Unknown,
+    /// 自動で録る。
+    Auto,
+    /// 利用者が、録る・録らないと決めた。
+    Chosen(bool),
+}
+impl Standing {
+    pub fn records(self) -> bool {
+        matches!(self, Self::Auto | Self::Chosen(true))
+    }
 }
 
 pub struct State {
@@ -406,6 +419,8 @@ pub struct State {
     /// 開き直した回数。前に頼んだ読み込みが後から届いても、取り違えない。
     pub turn: u32,
     pub clips: Vec<Clip>,
+    /// `clips` を日付ごとに分けたもの。
+    pub days: Vec<Day>,
     /// 一覧を読んでいる途中。
     pub listing: bool,
     /// 一覧の絵。作っている間と、作れなかったものは `None`。
@@ -415,22 +430,22 @@ pub struct State {
     pub status: Status,
     /// もう知らせた不調。
     pub told: Option<String>,
-    /// 前面にあったが、録画の対象に入っていない実行ファイル。
-    pub guest: Option<Guest>,
-    /// 自動で見つかって、録っているゲーム。
-    pub playing: Option<Guest>,
+    pub front: Option<Front>,
     pub note: Option<Note>,
     /// 画面が見えているか。見えない間の失敗は、次に開いたときに出す。
     pub shown: bool,
     pub unread: Option<String>,
-    pub busy: Option<Busy>,
+    /// 開くものを読んでいる途中。
+    pub loading: bool,
+    /// 保存や切り直しの途中。ファイルを書き換えているので、その間は消したり、重ねて保存したりしない。
+    pub saving: bool,
     /// コピーを作っている途中。保存や切り直しとは、互いに待たない。
     pub copying: bool,
     /// 選んだまま、まだ保存していない範囲。ページを移っても、閉じても、戻せば残っている。
     kept: HashMap<String, Kept>,
     pub import: Import,
     /// 開いているクリップを消すか、確かめている。
-    pub doomed: bool,
+    pub confirming_delete: bool,
     /// 名前を変えている途中なら、始めの名前。書いている途中の字は、入力欄が持つ。
     pub naming: Option<String>,
     /// どのキーの設定を待っているか。
@@ -453,27 +468,50 @@ impl State {
             reel: None,
             turn: 0,
             clips: Vec::new(),
+            days: Vec::new(),
             listing: false,
             covers: HashMap::new(),
             making_covers: false,
             visible: 0..0,
             status: Status::default(),
             told: None,
-            guest: None,
-            playing: None,
+            front: None,
             note: None,
             shown: false,
             unread: None,
-            busy: None,
+            loading: false,
+            saving: false,
             copying: false,
             kept: recall().unwrap_or_default(),
             import: Import::default(),
-            doomed: false,
+            confirming_delete: false,
             naming: None,
             capturing: None,
             library: Scroll::default(),
             settings: Scroll::default(),
         }
+    }
+    /// 一覧を入れ替える。新しい順に並んでいること。
+    pub fn list(&mut self, clips: Vec<Clip>) {
+        self.days.clear();
+        for (first, c) in clips.iter().enumerate() {
+            let name = day_text(c.info.recorded_ms);
+            match self.days.last_mut() {
+                Some(d) if d.name == name => d.count += 1,
+                _ => self.days.push(Day { name, first, count: 1 }),
+            }
+        }
+        self.clips = clips;
+    }
+    /// 前面のプログラムを、今の設定で録るか。
+    pub fn standing(&self) -> Option<(&Front, Standing)> {
+        let f = self.front.as_ref()?;
+        let how = match self.draft.game(&f.path) {
+            Some(g) => Standing::Chosen(g.record),
+            None if f.store && self.draft.auto_games => Standing::Auto,
+            None => Standing::Unknown,
+        };
+        Some((f, how))
     }
     /// 今の範囲を覚えておく。別のものを開く前に呼ぶ。
     pub fn stash(&mut self) {
@@ -506,7 +544,7 @@ impl State {
     /// ページを移る。途中の操作は取り消す。
     pub fn go(&mut self, page: Page) {
         self.page = page;
-        self.doomed = false;
+        self.confirming_delete = false;
         self.naming = None;
         self.capturing = None;
         crate::work::rehook();
@@ -551,7 +589,7 @@ impl State {
         self.note = Some(Note { text, hold, until: None });
     }
     pub fn open(&mut self, r: anyhow::Result<Option<Reel>>) {
-        self.busy = None;
+        self.loading = false;
         self.reel = r.unwrap_or_else(|e| {
             self.say(format!("{e:#}"), Tone::Bad);
             None
@@ -577,15 +615,15 @@ impl State {
         self.remember();
         crate::work::rehook();
         self.reel = None;
-        self.clips = Vec::new();
+        self.list(Vec::new());
         self.covers = HashMap::new();
         self.library = Scroll::default();
         self.settings = Scroll::default();
-        self.doomed = false;
+        self.confirming_delete = false;
         self.naming = None;
         self.capturing = None;
         self.note = None;
-        self.busy = None;
+        self.loading = false;
         self.page = Page::Edit;
     }
     /// 見えている範囲で、まだ絵のないクリップ。少しずつ頼む。離れたものは手放す。
@@ -600,6 +638,23 @@ impl State {
         self.covers.extend(missing.iter().map(|c| (c.id.clone(), None)));
         missing
     }
+}
+
+/// 一覧の、同じ日のひとまとまり。
+pub struct Day {
+    pub name: String,
+    /// 最初のクリップの番号と、本数。
+    pub first: usize,
+    pub count: usize,
+}
+
+fn day_text(ms: i64) -> String {
+    if ms <= 0 {
+        return tr("Unknown date", "日付なし").into();
+    }
+    let (y, m, d, _) = zanzo_core::civil(ms / 1000 + zanzo_pc::paths::utc_offset(ms));
+    let month = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"][(m - 1).clamp(0, 11) as usize];
+    tf!("{month} {d}, {y}", "{y}年{m}月{d}日")
 }
 
 pub fn clock_text(t: Ticks, fraction: bool) -> String {
@@ -625,7 +680,7 @@ mod tests {
     fn chosen_ranges_survive_the_process() {
         let home = std::env::temp_dir().join(format!("zanzo-ranges-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
-        // この crate の試験はこれ1つなので、他のスレッドは環境変数を見ていない
+        // 他の試験は範囲を覚えさせないので、この場所を見ない
         unsafe { std::env::set_var("ZANZO_HOME", &home) };
         assert!(recall().is_none());
         let k = |from, to| Kept { from, to, at: now() };

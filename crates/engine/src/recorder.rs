@@ -3,7 +3,7 @@
 use zanzo_core::lang::tr;
 use crate::clock;
 use crate::encode::{Packet, RATE};
-use crate::film::{PATIENCE, film};
+use crate::film::{Memory, film};
 use crate::listen::listen;
 use anyhow::{Context, Result, ensure};
 use std::path::{Path, PathBuf};
@@ -29,6 +29,11 @@ const MIN_FREE: u64 = 5 << 30;
 /// 作り直しが効いたとみなす、届いた数。映像はコマ、音は受け取った数（10ミリ秒ごと）で、どちらも1〜2秒ぶん。
 /// 1つ届いただけで効いたことにすると、すぐ止まるのを繰り返しても、いつまでも知らせない。
 const ENOUGH: [u64; 2] = [60, 100];
+
+/// スレッドがこれだけ長く応えなければ、固まったとみなす。
+const HUNG: Ticks = 15 * SECOND;
+/// この間に何度も止まったら、そのたびに直っていても知らせる。
+const OFTEN: (Ticks, usize) = (300 * SECOND, 3);
 
 /// 不調の出どころ。直ったら、その分だけを取り下げる。
 #[derive(Clone, Copy)]
@@ -66,6 +71,10 @@ pub struct Shared {
     pub arrived: [AtomicU64; 2],
     /// 不調を知らせたときの `arrived`。そこから続けて届けば、直ったとみなす。
     pub blamed: [AtomicU64; 2],
+    /// 各スレッドが最後に動いた時刻。始まる前は 0。
+    beats: [AtomicI64; 3],
+    /// 録画の大きさより、窓がずっと大きくなった。
+    pub outgrown: AtomicBool,
     pub encoder: Mutex<String>,
     pub trouble: Mutex<[Option<String>; 3]>,
 }
@@ -165,9 +174,14 @@ impl Shared {
     pub fn stopped(&self) -> bool {
         self.stop.load(Relaxed)
     }
-    fn pause(&self, d: Duration) {
+    /// 固まっていないことを示す。
+    pub fn beat(&self, part: Part) {
+        self.beats[part as usize].store(clock::now(), Relaxed);
+    }
+    fn pause(&self, part: Part, d: Duration) {
         let until = std::time::Instant::now() + d;
         while !self.stopped() && std::time::Instant::now() < until {
+            self.beat(part);
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -190,9 +204,10 @@ impl Shared {
     }
     /// `run` を、止めるように言われるまで動かし続ける。落ちたら間を空けてやり直す。
     fn keep_alive(&self, part: Part, what: &str, state: &Lamp, mut run: impl FnMut() -> Result<()>) {
-        let mut tries = 0;
+        let (mut tries, mut stops) = (0, Vec::new());
         let arrived = || self.arrived[part as usize].load(Relaxed);
         while !self.stopped() {
+            self.beat(part);
             let before = arrived();
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut run)).unwrap_or_else(|_| Err(anyhow::anyhow!("internal error")));
             if self.stopped() {
@@ -206,11 +221,14 @@ impl Shared {
             self.restarts.fetch_add(1, Relaxed);
             if let Err(e) = r {
                 crate::log(&format!("{}: {e:#}", ["video", "audio", "disk"][part as usize]));
-                if tries >= 1 {
+                let now = clock::now();
+                stops.retain(|t| now - t < OFTEN.0);
+                stops.push(now);
+                if tries >= 1 || stops.len() >= OFTEN.1 {
                     self.complain(part, tf!("{what} capture stopped: {e:#}", "{what}の取り込みが止まりました: {e:#}"));
                 }
             }
-            self.pause(wait_before_retry(tries));
+            self.pause(part, wait_before_retry(tries));
             tries += 1;
         }
         state.set(Health::Off);
@@ -234,10 +252,8 @@ impl Recorder {
         threads.push(thread("write", THREAD_PRIORITY(0), move || write(&s, &rx, writer, &dir))?);
         let (s, t, v) = (shared.clone(), tx.clone(), c.video.clone());
         threads.push(thread("capture", THREAD_PRIORITY_ABOVE_NORMAL, move || {
-            // 作り直しても録画の大きさは変えない。変えると、前の分とつながらなくなる
-            let mut size = None;
-            let mut patience = (PATIENCE, 0);
-            s.keep_alive(Part::Video, tr("Video", "映像"), &s.video, || film(&s, &t, window, &v, &mut size, &mut patience));
+            let mut memory = Memory::new();
+            s.keep_alive(Part::Video, tr("Video", "映像"), &s.video, || film(&s, &t, window, &v, &mut memory));
         })?);
         if c.audio.enabled {
             let (s, t, kbps) = (shared.clone(), tx.clone(), c.audio.kbps);
@@ -256,6 +272,28 @@ impl Recorder {
         let (tx, rx) = sync_channel(1);
         self.items.as_ref().context(tr("Not recording", "録画していません"))?.send(Item::Flush(tx)).ok().context("writing has stopped")?;
         Ok(Flushing(rx))
+    }
+
+    /// 続けられなくなったスレッドがあれば、その理由。録画ごと始め直すしかない。
+    pub fn broken(&self) -> Option<String> {
+        if self.gave_up() {
+            return None;
+        }
+        // 止めていないのに終わっているのは、内部エラー
+        if self.threads.iter().any(JoinHandle::is_finished) {
+            return Some(tr("Recording stopped because of an internal error", "内部エラーで録画が止まりました").into());
+        }
+        let hung = |p: Part| {
+            let at = self.shared.beats[p as usize].load(Relaxed);
+            at != 0 && clock::now() - at > HUNG
+        };
+        let what = [(Part::Disk, tr("the disk", "ディスク")), (Part::Video, tr("the video", "映像")), (Part::Audio, tr("the audio", "音"))].into_iter().find(|x| hung(x.0))?.1;
+        Some(tf!("Recording stopped: {what} is not responding", "録画が止まりました（{what}が応えません）"))
+    }
+
+    /// 録画の大きさより、窓がずっと大きくなっているか。
+    pub fn outgrown(&self) -> bool {
+        self.shared.outgrown.load(Relaxed)
     }
 
     /// 自分から録画をやめた（空き容量が足りないなど）。
@@ -328,8 +366,11 @@ fn write(s: &Shared, rx: &Receiver<Item>, mut w: Writer, dir: &Path) {
     let audio_len = 1024 * SECOND / Ticks::from(RATE);
     let sample = |pts, duration, key| Sample { source: 0, offset: 0, size: 0, pts, dts: pts, duration, key };
     loop {
+        s.beat(Part::Disk);
         let item = match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(i) => Some(i),
+            // 固まって置き去りにしたスレッドがいると、送り口がいつまでも閉じない
+            Err(RecvTimeoutError::Timeout) if s.stopped() => break,
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => break,
         };
@@ -355,6 +396,7 @@ fn write(s: &Shared, rx: &Receiver<Item>, mut w: Writer, dir: &Path) {
             }
             None => Ok(()),
         };
+        assert!(!crate::fault("write"), "trial");
         let r = if crate::fault("disk") { w.lose() } else { r };
         match r {
             Err(e) => {

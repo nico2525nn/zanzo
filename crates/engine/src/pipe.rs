@@ -29,11 +29,16 @@ fn instance(first: bool) -> Result<HANDLE> {
     if h.is_invalid() { Err(windows::core::Error::from_thread().into()) } else { Ok(h) }
 }
 
-/// 待ち受けを始める。すでに動いていれば失敗する（二重起動の検出も兼ねる）。
-///
-/// `answer` は返事を返す。`Watch` のときは `None` を返し、つながった口を自分で持つ。
-pub fn serve(answer: impl Fn(Request, &File) -> Option<Event> + Send + Sync + 'static) -> Result<()> {
-    let first = instance(true).context(tr("Zanzo is already running", "Zanzo はもう動いています"))?.0 as usize;
+/// 待ち受けの名前を取った印。
+pub struct Claim(usize);
+
+/// 名前を取る。すでに動いていれば失敗する（二重起動の検出も兼ねる）。ここから [`serve`] までに届いた頼みは、待たせておく。
+pub fn claim() -> Result<Claim> {
+    Ok(Claim(instance(true).context(tr("Zanzo is already running", "Zanzo はもう動いています"))?.0 as usize))
+}
+
+/// 受け付けを始める。`answer` は返事を返す。`Watch` のときは `None` を返し、つながった口を自分で持つ。
+pub fn serve(Claim(first): Claim, answer: impl Fn(Request, &File) -> Option<Event> + Send + Sync + 'static) -> Result<()> {
     let answer = std::sync::Arc::new(answer);
     std::thread::Builder::new().name("pipe".into()).stack_size(128 << 10).spawn(move || {
         let mut next = Some(first);

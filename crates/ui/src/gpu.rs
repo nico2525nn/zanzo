@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -26,6 +26,8 @@ use windows_numerics::{Matrix3x2, Vector2};
 pub struct Device {
     pub device: ID3D11Device,
     pub manager: IMFDXGIDeviceManager,
+    /// 何番目に作ったものか。使う側はこれを覚えておき、変わっていたら作り直す。
+    pub turn: u32,
 }
 unsafe impl Send for Device {}
 
@@ -56,7 +58,8 @@ pub fn shared() -> Result<Device> {
         MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
         let manager = manager.context("no device manager")?;
         manager.ResetDevice(&device, token)?;
-        Ok(slot.insert(Device { device, manager }).clone())
+        static TURN: AtomicU32 = AtomicU32::new(0);
+        Ok(slot.insert(Device { device, manager, turn: TURN.fetch_add(1, Relaxed) }).clone())
     }
 }
 
@@ -75,23 +78,14 @@ pub fn is_warm() -> bool {
     TRIED.load(Relaxed)
 }
 
-/// 装置が使えなくなっているか。ドライバーの更新などで起きる。
-pub fn is_lost() -> bool {
-    #[cfg(feature = "snap")]
-    if LOSE.swap(false, Relaxed) {
-        return true;
-    }
-    DEVICE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|d| unsafe { d.device.GetDeviceRemovedReason() }.is_err())
+/// `turn` 番目の装置が、今も使えるか。ドライバーの更新などで使えなくなる。
+pub fn is_current(turn: u32) -> bool {
+    DEVICE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|d| d.turn == turn && unsafe { d.device.GetDeviceRemovedReason() }.is_ok())
 }
-
-/// 検査用。装置が使えなくなったことにする。
-#[cfg(feature = "snap")]
-pub fn lose() {
-    *DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    LOSE.store(true, Relaxed);
+/// `turn` 番目の装置を、もう使わない。次に要るときに作り直す。
+pub fn discard(turn: u32) {
+    DEVICE.lock().unwrap_or_else(|e| e.into_inner()).take_if(|d| d.turn == turn);
 }
-#[cfg(feature = "snap")]
-static LOSE: AtomicBool = AtomicBool::new(false);
 
 /// 使っていない GPU のメモリを返す。
 pub fn trim() {
@@ -489,7 +483,7 @@ fn color(Color(rgb, a): Color) -> D2D1_COLOR_F {
 // ───────── 窓に重ねる ─────────
 
 /// 1枚の面。前に描いたものを覚えておき、違う所だけを描き直す。
-struct Sheet {
+struct Layer {
     visual: IDCompositionVisual2,
     surface: IDCompositionSurface,
     size: (i32, i32),
@@ -498,7 +492,7 @@ struct Sheet {
     clear: Option<D2D1_COLOR_F>,
 }
 
-impl Sheet {
+impl Layer {
     fn new(d: &IDCompositionDesktopDevice, (w, h): (i32, i32), solid: bool) -> Result<Self> {
         unsafe {
             let alpha = if solid { DXGI_ALPHA_MODE_IGNORE } else { DXGI_ALPHA_MODE_PREMULTIPLIED };
@@ -536,12 +530,13 @@ impl Sheet {
 
 /// 窓の中身。下から、画面・映像・手前に出すもの。
 pub struct Stage {
+    turn: u32,
     device: IDCompositionDesktopDevice,
     _target: IDCompositionTarget,
     root: IDCompositionVisual2,
     brush: Brush,
-    base: Sheet,
-    above: Option<Sheet>,
+    base: Layer,
+    above: Option<Layer>,
     /// 映像の面と、それを出している再生の番号。
     video: Option<(IDCompositionVisual2, u32)>,
     placed: (i32, i32),
@@ -550,16 +545,21 @@ pub struct Stage {
 impl Stage {
     pub fn new(hwnd: HWND, size: (i32, i32)) -> Result<Self> {
         unsafe {
+            let gpu = shared()?;
             let brush = Brush::new()?;
-            let device: IDCompositionDesktopDevice = DCompositionCreateDevice2(&brush.on(&shared()?)?)?;
+            let device: IDCompositionDesktopDevice = DCompositionCreateDevice2(&brush.on(&gpu)?)?;
             let target = device.CreateTargetForHwnd(hwnd, true)?;
             let root = device.CreateVisual()?;
             target.SetRoot(&root)?;
-            let base = Sheet::new(&device, size, true)?;
+            let base = Layer::new(&device, size, true)?;
             root.AddVisual(&base.visual, true, None)?;
-            Ok(Self { device, _target: target, root, brush, base, above: None, video: None, placed: (0, 0) })
+            Ok(Self { turn: gpu.turn, device, _target: target, root, brush, base, above: None, video: None, placed: (0, 0) })
         }
     }
+    pub fn is_current(&self) -> bool {
+        is_current(self.turn)
+    }
+
     /// 映像を出す。変わったものがあれば真。
     fn put_video(&mut self, player: Option<(&Player, Rect)>, scale: f32) -> Result<bool> {
         unsafe {
@@ -613,7 +613,7 @@ impl Stage {
             }
         } else {
             if self.above.is_none() {
-                let a = Sheet::new(&self.device, self.base.size, false)?;
+                let a = Layer::new(&self.device, self.base.size, false)?;
                 // 相手を書かないと、一番奥に入る
                 let below = self.video.as_ref().map_or(&self.base.visual, |v| &v.0);
                 unsafe { self.root.AddVisual(&a.visual, true, below)? };

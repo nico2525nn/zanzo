@@ -9,6 +9,7 @@ pub mod db;
 pub mod lang;
 pub mod media;
 pub mod mp4;
+pub mod picture;
 pub mod protocol;
 pub mod ring;
 pub mod shrink;

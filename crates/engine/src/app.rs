@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use std::fs::File;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -24,7 +25,6 @@ use zanzo_pc::{games, paths, window};
 const TRAY: u32 = WM_APP + 1;
 const RELOAD: u32 = WM_APP + 2;
 const FREE: u32 = WM_APP + 3;
-const TICK: usize = 1;
 const MENU_OPEN: usize = 1;
 const MENU_SETTINGS: usize = 2;
 const MENU_QUIT: usize = 3;
@@ -35,6 +35,8 @@ struct App {
     /// 録画をやめた後、次に試すまで待つ時刻。
     rest_until: Ticks,
     trouble: Option<String>,
+    /// 設定ファイルが読めない理由。直るまで、既定の設定で動く。
+    bad_config: Option<String>,
     /// 使えないキー。録画の不調とは別に、直すまで出し続ける。
     bad_keys: Vec<String>,
     /// この時刻まで、キーを手放している。
@@ -56,6 +58,39 @@ struct App {
     greeted: Vec<String>,
     /// 前面にある、録画していないゲームの窓と、続けて見た秒数。
     front: (isize, u32),
+    /// 録画が続けられなくなっている、窓が録画よりずっと大きい、録画していない。それぞれ、続けて見た秒数。
+    broken: u32,
+    outgrown: u32,
+    idle: u32,
+    quitting: bool,
+}
+
+/// 名前の欄を埋めるだけの、始まりの状態。
+fn fresh(config: Config, bad_config: Option<String>) -> App {
+    let sounds = Arc::new(Sounds::new(config.overlay.volume));
+    App {
+        config,
+        recorder: None,
+        rest_until: 0,
+        trouble: None,
+        bad_config,
+        bad_keys: Vec::new(),
+        keys_free_until: 0,
+        told: (None, 0),
+        jobs: Vec::new(),
+        screens: Vec::new(),
+        starting: None,
+        sounds,
+        window: 0,
+        in_game: false,
+        drawn: None,
+        greeted: Vec::new(),
+        front: (0, 0),
+        broken: 0,
+        outgrown: 0,
+        idle: 0,
+        quitting: false,
+    }
 }
 
 static TASKBAR: AtomicU32 = AtomicU32::new(0);
@@ -69,15 +104,26 @@ pub fn message(text: &str) {
     unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Zanzo"), MB_OK | MB_ICONWARNING) };
 }
 
-pub fn run() -> Result<()> {
-    let config = paths::config()?;
-    if let Err(e) = pipe::serve(answer) {
+/// `again` は、落ちたので起こし直されたとき。
+pub fn run(again: bool) -> Result<()> {
+    let claim = match pipe::claim() {
+        Ok(c) => c,
         // もう動いている。スタートメニューから開こうとしているので、画面を出す
-        return zanzo_pc::link::ask(&Request::OpenOverlay).map(drop).map_err(|_| e);
-    }
-    zanzo_core::clip::recover(&paths::shelf(&config)?);
-    let sounds = Arc::new(Sounds::new(config.overlay.volume));
-    APP.set(Mutex::new(App { config, recorder: None, rest_until: 0, trouble: None, bad_keys: Vec::new(), keys_free_until: 0, told: (None, 0), jobs: Vec::new(), screens: Vec::new(), starting: None, sounds, window: 0, in_game: false, drawn: None, greeted: Vec::new(), front: (0, 0) })).ok();
+        Err(e) => return zanzo_pc::link::ask(&Request::OpenOverlay).map(drop).map_err(|_| e),
+    };
+    crate::watch::begin();
+    // 設定が読めなくても、録画はする。読めないファイルは、直せるようにそのまま残す
+    let (config, bad) = match paths::config() {
+        Ok(c) => (c, None),
+        Err(e) => {
+            log(&format!("settings: {e:#}"));
+            (paths::default_config()?, Some(format!("{e:#}")))
+        }
+    };
+    // 保存先のドライブが眠っていることもあるので、待たない
+    let shelf = paths::shelf(&config)?;
+    std::thread::spawn(move || zanzo_core::clip::recover(&shelf));
+    APP.set(Mutex::new(fresh(config, bad))).ok();
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSW { lpfnWndProc: Some(procedure), hInstance: instance.into(), lpszClassName: w!("ZanzoEngine"), ..Default::default() };
@@ -89,9 +135,16 @@ pub fn run() -> Result<()> {
         TASKBAR.store(RegisterWindowMessageW(w!("TaskbarCreated")), Relaxed);
         tray(hwnd, NIM_ADD, None);
         keys(hwnd);
-        SetTimer(Some(hwnd), TICK, 1000, None);
-        look();
-        show_state();
+        pipe::serve(claim, answer)?;
+        std::thread::Builder::new().name("look".into()).spawn(watch_games)?;
+        let news = match app().bad_config.clone() {
+            _ if again => Some(tr("Zanzo stopped unexpectedly and was started again. Earlier recordings are still there.", "Zanzo が落ちたので、起動し直しました。前の録画は残っています。").to_string()),
+            bad => bad,
+        };
+        if let Some(why) = news {
+            app().sounds.play(Sound::Failed);
+            tray(hwnd, NIM_MODIFY, Some(&why));
+        }
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             DispatchMessageW(&m);
@@ -106,10 +159,13 @@ pub fn run() -> Result<()> {
 fn finish() {
     let (recorder, jobs) = {
         let mut a = app();
+        a.quitting = true;
         (a.recorder.take(), std::mem::take(&mut a.jobs))
     };
-    for j in jobs {
-        j.join().ok();
+    // 抜けたドライブなどで固まった仕事に、付き合い続けない
+    let until = Instant::now() + Duration::from_secs(120);
+    while jobs.iter().any(|j| !j.is_finished()) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
     }
     drop(recorder);
 }
@@ -129,11 +185,6 @@ unsafe extern "system" fn procedure(hwnd: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 Some(Action::Copy) => copy_last(),
                 None => {}
             },
-            WM_TIMER => {
-                look();
-                show_state();
-                follow_game();
-            }
             // エクスプローラーが起動し直すと、アイコンが消える
             m if m != 0 && m == TASKBAR.load(Relaxed) => tray(hwnd, NIM_ADD, None),
             RELOAD => keys(hwnd),
@@ -163,9 +214,14 @@ fn follow_game() {
     if a.keys_free_until != 0 || std::mem::replace(&mut a.in_game, now) == now {
         return;
     }
-    let hwnd = HWND(a.window as _);
     drop(a);
-    keys(hwnd);
+    ask_keys();
+}
+
+/// ホットキーの登録し直しを頼んで、終わるのを待つ。登録は、窓を持つスレッドでしかできない。`app()` を持ったまま呼ばないこと。
+fn ask_keys() {
+    let hwnd = HWND(app().window as _);
+    unsafe { SendMessageW(hwnd, RELOAD, None, None) };
 }
 
 /// ホットキーを登録し直す。使えないキーは知らせて、設定が変わるまで覚えておく。
@@ -313,59 +369,124 @@ fn candidate(a: &mut App) -> Option<(HWND, String)> {
     (a.front.1 >= wait).then_some((front, name))
 }
 
-/// 1秒ごとに、録画するゲームが前面にあるかを見る。
+/// 1秒ごとに、録画するゲームが前面にあるかを見る。重いファイル操作もあるので、窓とは別のスレッドで行う。
+fn watch_games() {
+    while !app().quitting {
+        if crate::fault("crash") {
+            std::process::abort();
+        }
+        look();
+        show_state();
+        follow_game();
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 fn look() {
+    // 前面が何のゲームかは、ファイルを読んで調べる。`app()` を取る前に済ませ、答えを覚えさせておく
+    if let Some(p) = window::owner(unsafe { GetForegroundWindow() }) {
+        games::known(&p);
+    }
     let mut a = app();
     if a.keys_free_until != 0 && clock::now() > a.keys_free_until {
         a.keys_free_until = 0;
-        let hwnd = HWND(a.window as _);
         drop(a);
-        keys(hwnd);
+        ask_keys();
         a = app();
     }
-    if let Some(r) = &a.recorder {
-        let now = r.status();
-        let now = now.trouble.clone().or_else(|| no_mic(&now));
-        if r.alive() && !r.gave_up() {
-            let renew = !r.follows(&a.config) && unsafe { GetForegroundWindow() }.0 as isize == r.window;
-            if renew || candidate(&mut a).is_some() {
-                log(if renew { "settings changed; starting over" } else { "another game window is in front; switching to it" });
-                let old = a.recorder.take();
-                job(&mut a, move || drop(old));
-                return;
-            }
-            let (told, at) = &a.told;
-            if now.is_some() && now != *told && clock::now() - at > 30 * SECOND {
-                a.told = (now.clone(), clock::now());
-                a.sounds.play(Sound::Failed);
-                let hwnd = HWND(a.window as _);
-                drop(a);
-                tray(hwnd, NIM_MODIFY, now.as_deref());
-            } else if now.is_none() && told.is_some() && clock::now() - at > 30 * SECOND {
-                a.told = (None, 0);
-            }
-            return;
-        }
-        let gave_up = r.gave_up();
-        let old = a.recorder.take();
-        // 片付けには時間がかかることがある。ホットキーを止めないよう、ここでは待たない
-        job(&mut a, move || drop(old));
+    if a.recorder.is_some() { mind(a) } else { begin(a) }
+}
+
+/// 録画をやめる。片付けには時間がかかることがあるので、待たない。
+fn retire(a: &mut App) {
+    (a.broken, a.outgrown, a.idle) = (0, 0, 0);
+    let old = a.recorder.take();
+    job(a, move || drop(old));
+}
+
+/// 録れていないことを知らせ、`rest` 秒休む。
+fn fail(mut a: MutexGuard<App>, why: String, rest: Ticks) {
+    log(&why);
+    a.rest_until = clock::now() + rest * SECOND;
+    // 同じことを、何度も鳴らし続けない
+    let new = a.told.0.as_ref() != Some(&why);
+    a.trouble = Some(why.clone());
+    if new {
+        a.told = (Some(why.clone()), clock::now());
+        a.sounds.play(Sound::Failed);
+        let hwnd = HWND(a.window as _);
+        drop(a);
+        tray(hwnd, NIM_MODIFY, Some(&why));
+    }
+}
+
+/// 録画中のものを見る。ゲームが終わった・壊れた・条件が変わったなら、やめる。次の回で始め直す。
+fn mind(mut a: MutexGuard<App>) {
+    let Some(r) = &a.recorder else { return };
+    let status = r.status();
+    let trouble = status.trouble.clone().or_else(|| no_mic(&status));
+    let front = unsafe { GetForegroundWindow() }.0 as isize == r.window;
+    let (alive, gave_up, broken, stale, small) = (r.alive(), r.gave_up(), r.broken(), !r.follows(&a.config), r.outgrown());
+    if !alive || gave_up {
+        retire(&mut a);
         if gave_up {
-            let why = now.unwrap_or_else(|| tr("Recording stopped", "録画を止めました").into());
-            a.trouble = Some(why.clone());
-            a.rest_until = clock::now() + 60 * SECOND;
-            a.sounds.play(Sound::Failed);
-            let hwnd = HWND(a.window as _);
-            drop(a);
-            tray(hwnd, NIM_MODIFY, Some(&why));
+            fail(a, trouble.unwrap_or_else(|| tr("Recording stopped", "録画を止めました").into()), 60);
         }
         return;
+    }
+    // スリープから戻った直後は、どのスレッドもしばらく動いていなかったように見える
+    a.broken = if broken.is_some() { a.broken + 1 } else { 0 };
+    if let Some(why) = broken.filter(|_| a.broken >= 3) {
+        retire(&mut a);
+        return fail(a, why, 2);
+    }
+    // 全画面への切り替えの途中など、一瞬だけ大きいときは待つ
+    a.outgrown = if small && front { a.outgrown + 1 } else { 0 };
+    let why = if stale && front {
+        "settings changed; starting over"
+    } else if a.outgrown >= 5 {
+        "the window grew; starting over"
+    } else if candidate(&mut a).is_some() {
+        "another game window is in front; switching to it"
+    } else {
+        ""
+    };
+    if !why.is_empty() {
+        log(why);
+        return retire(&mut a);
+    }
+    let (told, at) = &a.told;
+    let quiet = clock::now() - at > 30 * SECOND;
+    if trouble.is_some() && trouble != *told && quiet {
+        a.told = (trouble.clone(), clock::now());
+        a.sounds.play(Sound::Failed);
+        let hwnd = HWND(a.window as _);
+        drop(a);
+        tray(hwnd, NIM_MODIFY, trouble.as_deref());
+    } else if trouble.is_none() && told.is_some() && quiet {
+        a.told = (None, 0);
+    }
+}
+
+/// 前面にゲームがあれば、録り始める。
+fn begin(mut a: MutexGuard<App>) {
+    a.idle += 1;
+    if a.idle.is_multiple_of(60) {
+        // 遊び終わった後の録画も、期限が来たら消す
+        let keep = a.config.keep();
+        job(&mut a, move || zanzo_pc::buffers::sweep(keep));
     }
     if clock::now() < a.rest_until {
         return;
     }
     let Some((front, name)) = candidate(&mut a) else { return };
-    match Recorder::start(&a.config, &name, front.0 as isize) {
+    let c = a.config.clone();
+    // 録画先のドライブが眠っていることもある。その間も、キーや画面に応えられるようにする
+    drop(a);
+    let r = Recorder::start(&c, &name, front.0 as isize);
+    let mut a = app();
+    match r {
+        Ok(r) if a.quitting => drop(r),
         Ok(r) => {
             log(&format!("recording {name}"));
             (a.recorder, a.trouble) = (Some(r), None);
@@ -375,20 +496,7 @@ fn look() {
                 a.sounds.play(Sound::Heard);
             }
         }
-        Err(e) => {
-            log(&format!("cannot record: {e:#}"));
-            let why = tf!("Not recording: {e:#}", "録画できません: {e:#}");
-            a.trouble = Some(why.clone());
-            a.rest_until = clock::now() + 30 * SECOND;
-            // 同じことを、30秒ごとに鳴らし続けない
-            if a.told.0.as_ref() != Some(&why) {
-                a.told = (Some(why.clone()), clock::now());
-                a.sounds.play(Sound::Failed);
-                let hwnd = HWND(a.window as _);
-                drop(a);
-                tray(hwnd, NIM_MODIFY, Some(&why));
-            }
-        }
+        Err(e) => fail(a, tf!("Not recording: {e:#}", "録画できません: {e:#}"), 30),
     }
 }
 
@@ -448,7 +556,8 @@ fn hurry(work: impl FnOnce(Ticks) -> Result<Event> + Send + 'static) {
     a.sounds.play(Sound::Heard);
     let pressed = clock::now();
     job(&mut a, move || {
-        let r = work(pressed);
+        // 内部エラーでも、黙って終わらない。保存できたと思わせてしまう
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(pressed))).unwrap_or_else(|_| Err(anyhow::anyhow!(tr("Internal error", "内部エラー"))));
         let mut quiet = None;
         let mut a = app();
         let e = match r {
@@ -461,12 +570,13 @@ fn hurry(work: impl FnOnce(Ticks) -> Result<Event> + Send + 'static) {
                 let why = format!("{e:#}");
                 log(&why);
                 a.sounds.play(Sound::Failed);
-                let hwnd = HWND(a.window as _);
-                quiet = a.screens.is_empty().then(|| (hwnd, why.clone()));
+                quiet = Some((HWND(a.window as _), why.clone()));
                 Event::Failed { why }
             }
         };
         a.screens.retain(|(f, _)| pipe::send(f, &e).is_ok());
+        // 画面があれば、そちらに出る
+        let quiet = quiet.filter(|_| a.screens.is_empty());
         drop(a);
         if let Some((hwnd, why)) = quiet {
             tray(hwnd, NIM_MODIFY, Some(&why));
@@ -545,7 +655,7 @@ fn last(pressed: Ticks) -> Result<Last> {
 fn status(a: &App) -> Status {
     let mut s = a.recorder.as_ref().map(Recorder::status).unwrap_or_default();
     let mic = no_mic(&s);
-    s.trouble = s.trouble.or_else(|| a.trouble.clone()).or_else(|| bad_keys(a)).or_else(|| mic);
+    s.trouble = s.trouble.or_else(|| a.trouble.clone()).or_else(|| a.bad_config.clone()).or_else(|| bad_keys(a)).or_else(|| mic);
     s
 }
 
@@ -590,7 +700,7 @@ fn answer(r: Request, from: &File) -> Option<Event> {
                 a.sounds = Arc::new(Sounds::new(c.overlay.volume));
                 // 画質や音が変わったら、ゲームに戻ったときに録り直す（look）。前の分は残る
                 a.config = c;
-                a.trouble = None;
+                (a.trouble, a.bad_config, a.rest_until) = (None, None, 0);
                 // 録らないことにしたゲームは、すぐやめる
                 let path = a.recorder.as_ref().and_then(|r| window::owner(HWND(r.window as _)));
                 if path.is_some_and(|p| games::find(&a.config, &p).is_none()) {
@@ -598,10 +708,8 @@ fn answer(r: Request, from: &File) -> Option<Event> {
                     job(&mut a, move || drop(old));
                 }
                 a.keys_free_until = 0;
-                let h = HWND(a.window as _);
                 drop(a);
-                // 登録は窓を持つスレッドでしかできないので、頼んで待つ
-                unsafe { SendMessageW(h, RELOAD, None, None) };
+                ask_keys();
                 Event::Reloaded { bad_keys: app().bad_keys.clone() }
             }
             Request::ReleaseKeys => {

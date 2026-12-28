@@ -5,13 +5,13 @@ Remove-Item $o,"$d\drill" -Recurse -Force -EA 0; mkdir $o,"$d\drill" | Out-Null
 "language = `"en`"`nkeep_minutes = 15`nlast_seconds = 30" | Set-Content "$d\drill\config.toml"
 & "$d\fill.exe" "$d\src.mp4" "$d\drill\buffer" 900
 "録画 MB: {0:N0}" -f ((Get-ChildItem "$d\drill\buffer" | Measure-Object Length -Sum).Sum/1MB)
-$u=Start-Process "$d\snap.exe" -ArgumentList "--snap $o\drill.txt --scene drill --scale 1.5" -PassThru
-$w=[Diagnostics.Stopwatch]::StartNew(); while(!(Test-Path "$o\drill.txt") -and !$u.HasExited -and $w.Elapsed.TotalSeconds -lt 75){ Start-Sleep -Milliseconds 100 }
+& "$d\snap.exe" --snap "$o\seed" --scene seed | Out-Null
+$u=Start-Process "$d\snap.exe" -ArgumentList "--snap $o\drill.txt --scene drill --scale 1.5" -PassThru; $null=$u.Handle
+$w=[Diagnostics.Stopwatch]::StartNew(); while(!(Test-Path "$o\drill.txt") -and !$u.HasExited -and $w.Elapsed.TotalSeconds -lt 110){ Start-Sleep -Milliseconds 100 }
 function Load($n,$s){ if($u.HasExited){ "${n}: 終わっている ($($u.ExitCode))"; return }; $u.Refresh(); $c=$u.TotalProcessorTime; $t=[Diagnostics.Stopwatch]::StartNew(); Start-Sleep $s; $u.Refresh(); "{0}: private {1:N0} MB, working {2:N0} MB, CPU {3:N1}%/1コア" -f $n,($u.PrivateMemorySize64/1MB),($u.WorkingSet64/1MB),(100*($u.TotalProcessorTime-$c).TotalMilliseconds/$t.ElapsedMilliseconds) }
 Start-Sleep 1; Load '再生中' 2; Load '再生中' 2; Load '再生中' 2; Start-Sleep 3; Load '止めた後' 2
-if(!$u.WaitForExit(15000)){ '終わらない'; $u.Kill() }
-Get-Content "$o\drill.txt" -EA 0
-& "$d\snap.exe" --snap "$o\seed" --scene seed | Out-Null
+if(!$u.WaitForExit(15000)){ '不合格 終わらない'; $u.Kill() } elseif($u.ExitCode){ "不合格がある（終了値 $($u.ExitCode)）" }
+Get-Content "$o\drill.txt" -Encoding UTF8 -EA 0
 foreach($s in 'edit','library','settings','clip','note'){ Start-Process "$d\snap.exe" -ArgumentList "--snap $o\$s.bmp --scene $s --scale 1.5" -Wait }
 Get-ChildItem "$d\drill\*.log","$o\*.txt.txt","$o\*.bmp.txt" -EA 0 | %{ "== $($_.Name)"; Get-Content $_ -Encoding UTF8 }
 } *>&1 | Out-File "$o\log.txt" -Encoding utf8

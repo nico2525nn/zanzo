@@ -10,8 +10,20 @@ use zanzo_core::protocol::{Event, PIPE, Request};
 pub fn name() -> String {
     match std::env::var("ZANZO_PIPE") {
         Ok(s) if !s.is_empty() => format!("{PIPE}-{s}"),
-        _ => PIPE.into(),
+        _ => format!("{PIPE}{}", session()),
     }
+}
+/// サインインの番号。利用者を切り替えて使う PC でも、それぞれで動く。
+#[cfg(windows)]
+fn session() -> u32 {
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let mut id = 0;
+    unsafe { ProcessIdToSessionId(std::process::id(), &mut id) }.ok();
+    id
+}
+#[cfg(not(windows))]
+fn session() -> u32 {
+    0
 }
 
 /// 録画側からの知らせ。1行ずつ届く。

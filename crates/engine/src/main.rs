@@ -29,6 +29,8 @@ mod pipe;
 mod recorder;
 #[cfg(windows)]
 mod shrink;
+#[cfg(windows)]
+mod watch;
 
 #[cfg(windows)]
 fn main() {
@@ -40,7 +42,17 @@ fn main() {
         }
         return;
     }
-    if let Err(e) = app::run() {
+    // どこで起きたかを残す。残さないと、直しようがない
+    std::panic::set_hook(Box::new(|p| log(&format!("internal error: {p}"))));
+    if let [flag, pid] = &args[..]
+        && flag == watch::WATCH
+    {
+        if let Ok(pid) = pid.parse() {
+            watch::run(pid);
+        }
+        return;
+    }
+    if let Err(e) = app::run(args.first().is_some_and(|a| a == watch::AGAIN)) {
         log(&format!("startup: {e:#}"));
         app::message(&format!("{e:#}"));
         std::process::exit(1);

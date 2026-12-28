@@ -1,4 +1,4 @@
-//! 見た目。状態を読んで並べるだけで、判断は `state` と `work` に任せる。
+//! 見た目。状態を読んで並べ、触れたときに `state` と `work` のどれを呼ぶかを決める。
 //!
 //! 決めごと: iOS の標準の部品と同じ寸法・同じ灰色で作り、独自の飾りを足さない。
 //! - 左右の余白は 16。行の高さは 46。一覧の角は 10、切り替えの角は 9。
@@ -7,7 +7,7 @@
 //! - うまくいっている間は、状態を出さない。キーの案内は、重ねたときだけ出す。
 
 use crate::scene::{Align, Color, Cursor, Drag, Hit, Phase, Rect, Style, Ui, Wheel, rect};
-use crate::state::{Busy, Grab, Guest, Origin, Page, Reel, State, clock_text, size_text};
+use crate::state::{Front, Grab, Origin, Page, Reel, Standing, State, clock_text, size_text};
 use crate::{pc, work};
 use zanzo_core::clip::Clip;
 use zanzo_core::config::{Action, Codec, Config, Language};
@@ -32,8 +32,8 @@ const TRACK: Color = Color(0x767680, 0.24);
 pub const FIELD: u32 = 0x323236;
 const LINE: Color = Color(0x545458, 0.6);
 const LABEL: Color = Color(0xffffff, 1.0);
-const SECOND: Color = Color(0xebebf5, 0.6);
-const THIRD: Color = Color(0xebebf5, 0.3);
+const GRAY: Color = Color(0xebebf5, 0.6);
+const DIM: Color = Color(0xebebf5, 0.3);
 /// 選んだ所と、押せる言葉。色はこれだけ。
 const TINT: Color = Color(0x64d2ff, 1.0);
 const BLACK: Color = Color(0, 1.0);
@@ -116,7 +116,7 @@ fn segmented(ui: &mut Ui, key: &str, at: Rect, items: &[(&str, bool)], press: im
     }
     for (i, (name, on)) in items.iter().enumerate() {
         let r = one(each * i as f32);
-        ui.text(r, *name, PICK, Align::Center, if *on { LABEL } else { SECOND });
+        ui.text(r, *name, PICK, Align::Center, if *on { LABEL } else { GRAY });
         let press = press.clone();
         ui.press(format!("{key} {i}"), r, *name, move |s| press(s, i)).on(*on);
     }
@@ -132,8 +132,8 @@ fn chevron(ui: &mut Ui, at: [f32; 2], (w, h): (f32, f32), width: f32, ink: Color
 fn top(s: &State, ui: &mut Ui) {
     let x = rect(PANEL.0 - EDGE - 28.0, 12.0, 28.0, 28.0);
     ui.round(x, 14.0, if ui.is_pressed("close") { THUMB } else { PRESSED });
-    ui.line([x.x, x.y], &[[9.5, 9.5], [18.5, 18.5]], 2.0, SECOND);
-    ui.line([x.x, x.y], &[[18.5, 9.5], [9.5, 18.5]], 2.0, SECOND);
+    ui.line([x.x, x.y], &[[9.5, 9.5], [18.5, 18.5]], 2.0, GRAY);
+    ui.line([x.x, x.y], &[[18.5, 9.5], [9.5, 18.5]], 2.0, GRAY);
     ui.press("close", x, tr("Back to game", "ゲームに戻る"), |_| pc::close()).help(tr("Back to game (Esc)", "ゲームに戻る（Esc）"));
     match s.saved().filter(|_| s.page == Page::Edit) {
         Some(c) => clip_bar(s, c, ui, x.x - 20.0),
@@ -155,13 +155,13 @@ fn aside(s: &State, ui: &mut Ui) {
     let st = &s.status;
     let trouble = st.trouble.clone().or_else(|| (st.recording && (st.video == Health::Restarting || st.audio == Health::Restarting)).then(|| tr("Restarting the recording…", "録画を立て直しています…").into()));
     let r = s.reel.as_ref().filter(|_| s.page == Page::Edit);
-    let guest = s.guest.as_ref().filter(|g| g.full && r.is_some());
+    let offer = s.standing().filter(|(f, how)| f.full && r.is_some() && !how.records()).map(|x| x.0);
     let (older, newer) = r.map_or((None, None), |r| (r.sessions.older, r.sessions.newer));
-    let links = guest.is_some() || older.is_some() || newer.is_some();
+    let links = offer.is_some() || older.is_some() || newer.is_some();
     // 録れていないことは、リンクより上に出す
     if let Some(t) = &trouble {
         let at = if links { rect(EDGE, 6.0, W, 18.0) } else { rect(EDGE, 0.0, W, TOP) };
-        ui.words(at, t.clone(), FOOT, Align::Left, if links { 1 } else { 2 }, SECOND);
+        ui.words(at, t.clone(), FOOT, Align::Left, if links { 1 } else { 2 }, GRAY);
         ui.area("trouble", at, t.clone()).help(t.clone());
     }
     let middle = if trouble.is_some() { 36.0 } else { TOP / 2.0 };
@@ -173,8 +173,8 @@ fn aside(s: &State, ui: &mut Ui) {
             x += w + 20.0;
         }
     };
-    if let Some(g) = guest {
-        add(ui, "guest", record_words(g), Box::new(work::add_game));
+    if let Some(f) = offer {
+        add(ui, "record", record_words(f), Box::new(work::add_game));
     }
     if let Some(n) = older {
         add(ui, "older", tr("Earlier recording", "前の録画").into(), Box::new(move |s| work::record(s, Some(n))));
@@ -190,10 +190,10 @@ pub const NAME: Rect = rect((PANEL.0 - 360.0) / 2.0, 10.0, 360.0, 32.0);
 /// 保存済みのクリップを開いているとき。左で戻り、中央に名前、右に操作。
 fn clip_bar(s: &State, c: &Clip, ui: &mut Ui, right: f32) {
     let middle = TOP / 2.0;
-    if s.doomed {
+    if s.confirming_delete {
         ui.text(rect(300.0, 0.0, 360.0, TOP), tr("Delete this clip?", "このクリップを消しますか？"), STRONG, Align::Center, LABEL);
         let x = link(ui, "yes", right, middle, tr("Delete", "消す"), work::delete);
-        link(ui, "no", x - 20.0, middle, tr("Cancel", "やめる"), |s| s.doomed = false);
+        link(ui, "no", x - 20.0, middle, tr("Cancel", "やめる"), |s| s.confirming_delete = false);
         return;
     }
     let words = tr("Clips", "クリップ");
@@ -202,7 +202,7 @@ fn clip_bar(s: &State, c: &Clip, ui: &mut Ui, right: f32) {
     ui.line([EDGE, 17.0], &[[8.5, 2.0], [2.0, 9.0], [8.5, 16.0]], 2.2, ink);
     ui.text(rect(EDGE + 16.0, 10.0, back.w - 16.0, 32.0), words, BODY, Align::Left, ink);
     ui.press("back", back, words, work::library);
-    let x = link(ui, "delete", right, middle, tr("Delete", "消す"), |s| s.doomed = true);
+    let x = link(ui, "delete", right, middle, tr("Delete", "消す"), |s| s.confirming_delete = true);
     let x = link(ui, "show", x - 20.0, middle, tr("Show file", "場所を開く"), |s| {
         if let Some(p) = s.saved().map(Clip::path) {
             work::reveal(s, &p);
@@ -250,38 +250,62 @@ pub fn tip(ui: &mut Ui, at: Rect, words: &str) {
     ui.raise(from);
 }
 
-fn record_words(g: &Guest) -> String {
-    let name = &g.name;
+fn record_words(f: &Front) -> String {
+    let name = &f.name;
     tf!("Record {name}", "{name} を録画する")
 }
 
 // ───────── 切り抜き ─────────
 
 const SCREEN: Rect = rect(0.0, TOP, PANEL.0, VIDEO);
-/// 上の段と下の段で、縦の線をそろえる。
+/// 映像の下の段。
 const CONTROLS: f32 = TOP + VIDEO + 12.0;
 const STRIP_H: f32 = 52.0;
-const SQUARE: f32 = 52.0;
-const SAVE: Rect = rect(PANEL.0 - EDGE - 132.0, CONTROLS, 132.0, STRIP_H);
+
+/// 映像の下に並ぶものの置き場所。上の段と下の段で、縦の線をそろえる。
+struct Bars {
+    play: Rect,
+    strip: Rect,
+    /// 自分の声を録ったときだけ。
+    voice: Option<Rect>,
+    copy: Rect,
+    save: Rect,
+}
+
+fn bars(has_voice: bool) -> Bars {
+    const SQUARE: f32 = 52.0;
+    let square = |x: f32| rect(x, CONTROLS, SQUARE, SQUARE);
+    let save = rect(PANEL.0 - EDGE - 132.0, CONTROLS, 132.0, STRIP_H);
+    let copy = square(save.x - 8.0 - SQUARE);
+    let voice = has_voice.then(|| square(copy.x - 8.0 - SQUARE));
+    let play = square(EDGE);
+    let (left, right) = (play.right() + 12.0, voice.unwrap_or(copy).x - 12.0);
+    Bars { play, strip: rect(left, CONTROLS, right - left, STRIP_H), voice, copy, save }
+}
+
+/// 帯のうち、映像が並ぶ部分。
+pub fn film(r: &Reel) -> Rect {
+    bars(r.has_voice()).strip.inset(KNOB, 0.0)
+}
 
 fn editor(s: &State, ui: &mut Ui) {
     let Some(r) = &s.reel else {
-        let words = match &s.guest {
-            _ if s.busy.is_some() => return,
-            Some(g) => {
-                let words = record_words(g);
+        let words = match s.standing() {
+            _ if s.loading => return,
+            Some((f, how)) if !how.records() => {
+                let words = record_words(f);
                 let w = (ui.width(&words, STRONG) + 48.0).clamp(280.0, 600.0);
-                filled(ui, "guest", rect((PANEL.0 - w) / 2.0, BODY_AT.y + (BODY_AT.h - 52.0) / 2.0, w, 52.0), &words, work::add_game);
+                filled(ui, "record", rect((PANEL.0 - w) / 2.0, BODY_AT.y + (BODY_AT.h - 52.0) / 2.0, w, 52.0), &words, work::add_game);
                 return;
             }
-            None if s.playing.is_some() => tr("Recording starts when you go back to the game", "ゲームに戻ると、録画が始まります"),
+            Some(_) => tr("Recording starts when you go back to the game", "ゲームに戻ると、録画が始まります"),
             None => tr("Nothing recorded yet", "録画はまだありません"),
         };
-        return ui.text(BODY_AT, words, BODY, Align::Center, SECOND);
+        return ui.text(BODY_AT, words, BODY, Align::Center, GRAY);
     };
     ui.fill(SCREEN, BLACK);
     match r.player.failed() {
-        Some(why) => ui.text(SCREEN, why, BODY, Align::Center, SECOND),
+        Some(why) => ui.text(SCREEN, why, BODY, Align::Center, GRAY),
         None => {
             // 縦横比を保って収める
             let (w, h) = (r.media.width.max(1) as f32, r.media.height.max(1) as f32);
@@ -290,37 +314,37 @@ fn editor(s: &State, ui: &mut Ui) {
             ui.press("screen", SCREEN, tr("Play or pause", "再生・一時停止"), |s| s.reel.iter_mut().for_each(Reel::toggle));
         }
     }
-    let playing = r.player.is_playing();
-    let play = rect(EDGE, CONTROLS, SQUARE, SQUARE);
-    square(ui, "play", play, if playing { tr("Pause", "止める") } else { tr("Play", "再生") }, |s| s.reel.iter_mut().for_each(Reel::toggle)).help("Space");
-    if playing {
-        ui.round(rect(play.x + 18.0, play.y + 16.0, 5.5, 20.0), 1.5, LABEL);
-        ui.round(rect(play.x + 28.5, play.y + 16.0, 5.5, 20.0), 1.5, LABEL);
-    } else {
-        ui.polygon([play.x, play.y], &[[19.0, 15.0], [37.0, 26.0], [19.0, 37.0]], LABEL);
+    let at = bars(r.has_voice());
+    play(r, ui, at.play);
+    strip(r, ui, at.strip);
+    if let Some(at) = at.voice {
+        voice(r, ui, at);
     }
-    save(s, r, ui);
-    let mut x = SAVE.x - 8.0 - SQUARE;
-    copy(s, ui, rect(x, CONTROLS, SQUARE, SQUARE));
-    if r.has_voice() {
-        x -= 8.0 + SQUARE;
-        voice(r, ui, rect(x, CONTROLS, SQUARE, SQUARE));
-    }
-    let left = EDGE + SQUARE + 12.0;
-    let strip_at = rect(left, CONTROLS, x - 12.0 - left, STRIP_H);
-    strip(r, ui, strip_at);
-    ui.text(rect(EDGE - 6.0, CONTROLS + 70.0, SQUARE + 12.0, 14.0), r.label(r.now(), true), CLOCK, Align::Center, SECOND);
-    whole(r, ui, rect(strip_at.x, CONTROLS + 56.0, strip_at.w, 28.0));
-    if matches!(r.origin, Origin::Saved(_)) && r.changed() && s.busy.is_none() {
+    copy(s, ui, at.copy);
+    save(s, r, ui, at.save);
+    ui.text(rect(at.play.x - 6.0, CONTROLS + 70.0, at.play.w + 12.0, 14.0), r.label(r.now(), true), CLOCK, Align::Center, GRAY);
+    whole(r, ui, rect(at.strip.x, CONTROLS + 56.0, at.strip.w, 28.0));
+    if matches!(r.origin, Origin::Saved(_)) && r.changed() && !s.saving {
         let words = tr("Save as new", "別に保存");
-        let at = rect(SAVE.x, CONTROLS + 66.0, SAVE.w, 20.0);
+        let at = rect(at.save.x, CONTROLS + 66.0, at.save.w, 20.0);
         ui.text(at, words, FOOT, Align::Center, TINT);
         ui.press("new", at, words, |s| work::save(s, true)).help("Shift+Enter");
     }
 }
 
+fn play(r: &Reel, ui: &mut Ui, at: Rect) {
+    let on = r.player.is_playing();
+    square(ui, "play", at, if on { tr("Pause", "止める") } else { tr("Play", "再生") }, |s| s.reel.iter_mut().for_each(Reel::toggle)).help("Space");
+    if on {
+        ui.round(rect(at.x + 18.0, at.y + 16.0, 5.5, 20.0), 1.5, LABEL);
+        ui.round(rect(at.x + 28.5, at.y + 16.0, 5.5, 20.0), 1.5, LABEL);
+    } else {
+        ui.polygon([at.x, at.y], &[[19.0, 15.0], [37.0, 26.0], [19.0, 37.0]], LABEL);
+    }
+}
+
 /// 重なった2枚の紙。コピーの印。
-fn sheets(ui: &mut Ui, [x, y]: [f32; 2], size: f32, back: Color, ink: Color) {
+fn copy_mark(ui: &mut Ui, [x, y]: [f32; 2], size: f32, back: Color, ink: Color) {
     // 後ろの1枚は、前の1枚に隠れて縁だけが見える
     let (w, h, d) = (size * 0.72, size * 0.84, size * 0.26);
     let gap = size * 0.09;
@@ -334,12 +358,12 @@ fn copy(s: &State, ui: &mut Ui, at: Rect) {
     let words = tr("Copy without saving (Ctrl+C)", "保存せずにコピー（Ctrl+C）");
     square(ui, "copy", at, words, work::copy).help(words);
     let back = if ui.is_pressed("copy") { PRESSED } else { CELL };
-    sheets(ui, [at.x + 16.0, at.y + 15.0], 20.0, back, if s.copying { Color(0x808080, 1.0) } else { LABEL });
+    copy_mark(ui, [at.x + 16.0, at.y + 15.0], 20.0, back, if s.copying { Color(0x808080, 1.0) } else { LABEL });
 }
 
 /// 自分の声を入れるか。声を録ったときだけ出る。
 fn voice(r: &Reel, ui: &mut Ui, at: Rect) {
-    let words = if r.voice { tr("My voice is in (V)", "自分の声を入れる（V）") } else { tr("My voice is out (V)", "自分の声を入れない（V）") };
+    let words = if r.voice { tr("My voice: on (V)", "自分の声: 入（V）") } else { tr("My voice: off (V)", "自分の声: 切（V）") };
     square(ui, "voice", at, words, work::toggle_voice).help(words).on(r.voice);
     // 半透明だと、重なった所だけ濃くなる
     let ink = if r.voice { TINT } else { Color(0x9d9da3, 1.0) };
@@ -356,9 +380,9 @@ fn voice(r: &Reel, ui: &mut Ui, at: Rect) {
 }
 
 /// 残す長さを、そのままボタンに書く。
-fn save(s: &State, r: &Reel, ui: &mut Ui) {
+fn save(s: &State, r: &Reel, ui: &mut Ui, at: Rect) {
     let secs = zanzo_core::to_secs(r.to - r.from);
-    let words = if s.busy == Some(Busy::Save) {
+    let words = if s.saving {
         tr("Saving…", "保存中…").into()
     } else if !r.changed() {
         tr("Saved", "保存済み").into()
@@ -370,11 +394,11 @@ fn save(s: &State, r: &Reel, ui: &mut Ui) {
         let long = clock_text(r.to - r.from, false);
         tf!("Save {long}", "{long} を保存")
     };
-    if s.busy.is_none() && r.changed() {
-        filled(ui, "save", SAVE, &words, |s| work::save(s, false)).help("Enter");
+    if !s.saving && r.changed() {
+        filled(ui, "save", at, &words, |s| work::save(s, false)).help("Enter");
     } else {
-        ui.smooth(SAVE, 10.0, CELL);
-        ui.text(SAVE, words, STRONG, Align::Center, SECOND);
+        ui.smooth(at, 10.0, CELL);
+        ui.text(at, words, STRONG, Align::Center, GRAY);
     }
 }
 
@@ -443,12 +467,6 @@ fn strip(r: &Reel, ui: &mut Ui, at: Rect) {
             ui.drag(key, k, "", move |s, d| drag_strip(s, Drag { x: d.x + off, w: width + KNOB * 2.0, ..d })).cursor(Cursor::Sides);
         }
     }
-}
-
-/// 帯の、映像が並ぶ部分の幅。
-pub fn film_width(r: &Reel) -> f32 {
-    let right = SAVE.x - 8.0 - SQUARE - if r.has_voice() { 8.0 + SQUARE } else { 0.0 } - 12.0;
-    right - (EDGE + SQUARE + 12.0) - KNOB * 2.0
 }
 
 fn drag_strip(s: &mut State, d: Drag) {
@@ -524,16 +542,25 @@ fn whole(r: &Reel, ui: &mut Ui, at: Rect) {
             }
             let (a, b) = r.span();
             let t = a + ((b - a) as f64 * f64::from((d.x / d.w.max(1.0)).clamp(0.0, 1.0))) as Ticks;
+            if d.phase == Phase::Down {
+                // 範囲の中をつかんだら、触れただけでは動かさない。外を押したら、真ん中をそこへ
+                let inside = (r.from..r.to).contains(&t);
+                r.grab = Some(Grab::All(if inside { t - r.from } else { (r.to - r.from) / 2 }));
+            }
+            let Some(Grab::All(off)) = r.grab else { return };
             // 見ている所と、残す所を離さない
-            r.slide(t - (r.to - r.from) / 2);
+            r.slide(t - off);
             r.go((r.from + r.to) / 2);
             r.seek(r.from, d.phase == Phase::Up);
+            if d.phase == Phase::Up {
+                r.grab = None;
+            }
         });
     }
     // 時刻は、線の下の両端
     let under = rect(at.x, at.y + 14.0, at.w, 14.0);
-    ui.text(under, r.label(s, false), CLOCK, Align::Left, SECOND);
-    ui.text(under, r.label(e, false), CLOCK, Align::Right, SECOND);
+    ui.text(under, r.label(s, false), CLOCK, Align::Left, GRAY);
+    ui.text(under, r.label(e, false), CLOCK, Align::Right, GRAY);
 }
 
 // ───────── 送れる所 ─────────
@@ -554,7 +581,12 @@ fn scrollbar(ui: &mut Ui, at: Rect, s: crate::scene::Scroll, set: impl Fn(&mut S
     }
     ui.drag("scroll", lane, "", move |state, d| {
         let s = set(state);
-        s.jump((d.y - 4.0 - long / 2.0) / room.max(1.0) * s.most());
+        let (y, top) = (d.y - 4.0, room * (s.at / s.most().max(1.0)));
+        if d.phase == Phase::Down {
+            // 棒をつかんだら、触れただけでは動かさない。外を押したら、真ん中をそこへ
+            s.grip = if (top..top + long).contains(&y) { y - top } else { long / 2.0 };
+        }
+        s.jump((y - s.grip) / room.max(1.0) * s.most());
     }).cursor(Cursor::Arrow);
 }
 
@@ -576,35 +608,26 @@ fn library(s: &mut State, ui: &mut Ui) {
             true => tr("No clips yet", "クリップはまだありません").into(),
             false => tf!("Press {key} in a game to save a clip. They appear here.", "ゲーム中に {key} を押すとクリップが保存され、ここに並びます"),
         };
-        return ui.text(at, words, BODY, Align::Center, SECOND);
-    }
-    // 日付ごとに区切る。(見出し, 最初のクリップの番号, 本数)
-    let mut days: Vec<(String, usize, usize)> = Vec::new();
-    for (i, c) in s.clips.iter().enumerate() {
-        let name = day(c.info.recorded_ms);
-        match days.last_mut() {
-            Some(d) if d.0 == name => d.2 += 1,
-            _ => days.push((name, i, 1)),
-        }
+        return ui.text(at, words, BODY, Align::Center, GRAY);
     }
     let height = |n: usize| DAY + n.div_ceil(3) as f32 * TILE.1;
-    s.library.fit(days.iter().map(|d| height(d.2)).sum::<f32>() + GAP, at.h);
+    s.library.fit(s.days.iter().map(|d| height(d.count)).sum::<f32>() + GAP, at.h);
     let scroll = s.library;
     ui.area("list", at, "").wheel(|s, w| s.library.by(-w.dy * 2.5));
     ui.clip = Some(at);
     let mut y = at.y - scroll.at;
     let mut seen: Option<(usize, usize)> = None;
-    for (name, first, count) in days {
-        let tall = height(count);
+    for d in &s.days {
+        let tall = height(d.count);
         if y < at.bottom() && y + tall > at.y {
-            ui.text(rect(EDGE, y, 600.0, DAY), name, STRONG, Align::Left, LABEL);
-            for i in 0..count {
+            ui.text(rect(EDGE, y, 600.0, DAY), &*d.name, STRONG, Align::Left, LABEL);
+            for i in 0..d.count {
                 let r = rect(EDGE + (i % 3) as f32 * TILE.0, y + DAY + (i / 3) as f32 * TILE.1, TILE.0 - GAP, TILE.1 - GAP);
                 // キーで次へ進めるよう、すぐ外の1段も並べておく
                 if r.inset(0.0, -TILE.1).cross(&at).is_empty() {
                     continue;
                 }
-                let n = first + i;
+                let n = d.first + i;
                 seen = Some((seen.map_or(n, |x| x.0), n + 1));
                 tile(s, &s.clips[n], ui, r);
             }
@@ -614,15 +637,6 @@ fn library(s: &mut State, ui: &mut Ui) {
     ui.clip = None;
     s.visible = seen.map_or(0..0, |(a, b)| a..b);
     scrollbar(ui, at, scroll, |s| &mut s.library);
-}
-
-fn day(ms: i64) -> String {
-    if ms <= 0 {
-        return tr("Unknown date", "日付なし").into();
-    }
-    let (y, m, d, _) = zanzo_core::civil(ms / 1000 + zanzo_pc::paths::utc_offset(ms));
-    let month = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"][(m - 1).clamp(0, 11) as usize];
-    tf!("{month} {d}, {y}", "{y}年{m}月{d}日")
 }
 
 /// 使った高さを返す。
@@ -637,7 +651,7 @@ fn importer(s: &State, ui: &mut Ui) -> f32 {
     let words = at.inset(EDGE, 0.0);
     if s.import.running {
         ui.text(words, tr("Importing from Steam", "Steam から取り込んでいます"), BODY, Align::Left, LABEL);
-        ui.text(words, format!("{done} / {found}"), BODY, Align::Right, SECOND);
+        ui.text(words, format!("{done} / {found}"), BODY, Align::Right, GRAY);
     } else {
         ui.text(words, tf!("{found} clips from Steam, {size}", "Steam のクリップ {found}本、{size}"), BODY, Align::Left, LABEL);
         link(ui, "import", words.right(), at.y + at.h / 2.0, tr("Import", "取り込む"), work::import);
@@ -668,7 +682,7 @@ fn tile(s: &State, c: &Clip, ui: &mut Ui, at: Rect) {
         let (r, one) = (rect(at.right() - 38.0, at.y + 6.0, 32.0, 32.0), c.clone());
         square(ui, &copy, r, tr("Copy", "コピー"), move |s| work::copy_clip(s, one.clone())).help(tr("Copy", "コピー"));
         let back = if ui.is_pressed(&copy) { PRESSED } else { CELL };
-        sheets(ui, [r.x + 9.0, r.y + 8.0], 14.0, back, LABEL);
+        copy_mark(ui, [r.x + 9.0, r.y + 8.0], 14.0, back, LABEL);
     }
 }
 
@@ -704,7 +718,7 @@ fn settings(s: &mut State, ui: &mut Ui) {
     ui.area("list", BODY_AT, "").wheel(|s, w| s.settings.by(-w.dy * 2.5));
     ui.clip = Some(BODY_AT);
     for g in groups {
-        ui.text(rect(x + EDGE, y, WIDE, FOOT.line()), g.name, FOOT, Align::Left, SECOND);
+        ui.text(rect(x + EDGE, y, WIDE, FOOT.line()), g.name, FOOT, Align::Left, GRAY);
         y += FOOT.line() + 8.0;
         let n = g.rows.len();
         if n > 0 {
@@ -723,7 +737,7 @@ fn settings(s: &mut State, ui: &mut Ui) {
             let w = WIDE - EDGE * 2.0;
             let lines = ui.measure.lines(about, FOOT, w);
             let h = FOOT.line() * lines as f32;
-            ui.words(rect(x + EDGE, y + 8.0, w, h), about, FOOT, Align::Left, lines, SECOND);
+            ui.words(rect(x + EDGE, y + 8.0, w, h), about, FOOT, Align::Left, lines, GRAY);
             y += 8.0 + h;
         }
         y += 26.0;
@@ -751,7 +765,7 @@ fn cell(ui: &mut Ui, at: Rect, row: Row, (first, last): (bool, bool)) {
                 });
             } else {
                 right -= 100.0;
-                ui.text(rect(right, at.y, 100.0, at.h), now.to_string(), BODY, Align::Right, SECOND);
+                ui.text(rect(right, at.y, 100.0, at.h), now.to_string(), BODY, Align::Right, GRAY);
             }
         }
         Side::Flip(on, set) => {
@@ -771,7 +785,7 @@ fn cell(ui: &mut Ui, at: Rect, row: Row, (first, last): (bool, bool)) {
                 ui.corners(at, [a, a, b, b], PRESSED);
             }
             right -= 6.5;
-            chevron(ui, [right, middle - 5.0], (5.0, 5.0), 1.8, THIRD);
+            chevron(ui, [right, middle - 5.0], (5.0, 5.0), 1.8, DIM);
             let w = ui.width(&now, BODY).min(420.0);
             right -= 14.0 + w;
             ui.text(rect(right, at.y, w, at.h), now, BODY, Align::Right, ink);
@@ -791,28 +805,27 @@ fn groups(s: &State) -> Vec<Group> {
     let key = |action: Action, name: &str| {
         let now = zanzo_pc::key_label(c.keys.get(action));
         let (words, ink) = match s.capturing == Some(action) {
-            true => (tr("Press a key…", "キーを押してください…").into(), TINT),
-            false if now.is_empty() => (tr("Off", "なし").into(), SECOND),
-            false => (now, SECOND),
+            true => (match action {
+                // 画面を開くキーだけは、なしにできない
+                Action::Open => tr("Press a key…", "キーを押してください…"),
+                _ => tr("Press a key, or Backspace for none", "キーを押してください（Backspace でなし）"),
+            }.into(), TINT),
+            false if now.is_empty() => (tr("Off", "なし").into(), GRAY),
+            false => (now, GRAY),
         };
         row(&format!("{action:?}"), name, Side::More(words, ink, Rc::new(move |s| work::begin_capture(s, action))))
     };
     let l = usize::from(zanzo_core::lang::japanese());
     let mut games = vec![flip("auto", tr("Record games automatically", "ゲームを自動で録る"), c.auto_games, |c, on| c.auto_games = on)];
-    if let Some(g) = s.playing.as_ref().filter(|_| c.auto_games) {
-        games.push(row("playing", &g.name, Side::Link(tr("Don’t record", "録らない"), Rc::new(work::refuse_game))));
+    // 前面にあるもの。利用者が決めたものは、下に並ぶ
+    match s.standing() {
+        Some((f, Standing::Auto)) => games.push(row("front", &f.name, Side::Link(tr("Don’t record", "録らない"), Rc::new(work::refuse_game)))),
+        Some((f, Standing::Unknown)) => games.push(row("front", &f.name, Side::Link(tr("Record", "録画する"), Rc::new(work::add_game)))),
+        _ => {}
     }
-    if let Some(g) = &s.guest {
-        games.push(row("guest", &g.name, Side::Link(tr("Record", "録画する"), Rc::new(work::add_game))));
-    }
-    games.extend(c.games.iter().enumerate().map(|(i, g)| {
-        let words = if g.record { tr("Remove", "外す") } else { tr("Record again", "また録る") };
-        row(&format!("game {i}"), &g.name, Side::Link(words, Rc::new(move |s| {
-            if i < s.draft.games.len() {
-                s.draft.games.remove(i);
-                work::apply(s);
-            }
-        })))
+    games.extend(c.games.iter().map(|g| {
+        let (words, exe) = (if g.record { tr("Remove", "外す") } else { tr("Record again", "また録る") }, g.exe.clone());
+        row(&format!("game {exe}"), &g.name, Side::Link(words, Rc::new(move |s| work::forget_game(s, &exe))))
     }));
     let mut recording = vec![
         pick("keep", tr("Replay length", "さかのぼれる長さ"), MINUTES[l], c.keep_minutes, |c, v| c.keep_minutes = v),
@@ -861,7 +874,7 @@ fn groups(s: &State) -> Vec<Group> {
                 pick("extra", tr("Extra at each end", "前後の余白"), SPARE[l], c.margin_seconds, |c, v| c.margin_seconds = v),
                 pick("limit", tr("Copy size limit", "コピーの大きさの上限"), LIMIT[l], c.copy_mb, |c, v| c.copy_mb = v),
                 pick("volume", tr("Sound when saved", "保存したときの音"), VOLUME[l], c.overlay.volume, |c, v| c.overlay.volume = v),
-                row("folder", tr("Folder", "保存先"), Side::More(c.clips.display().to_string(), SECOND, Rc::new(work::pick_folder))),
+                row("folder", tr("Folder", "保存先"), Side::More(c.clips.display().to_string(), GRAY, Rc::new(work::pick_folder))),
             ],
         },
         Group {
@@ -960,7 +973,7 @@ mod tests {
     fn the_strip_trims_moves_and_seeks() {
         let mut s = state();
         let r = s.reel.as_ref().unwrap();
-        let (from, to, width) = (r.from, r.to, film_width(r));
+        let (from, to, width) = (r.from, r.to, film(r).w);
         assert_eq!((from, to), (r.span().1 - 30 * S, r.span().1));
         assert!((find(&mut s, "strip").at.w - KNOB * 2.0 - width).abs() < 0.01);
         let per = |s: &State| (s.reel.as_ref().unwrap().view.1 - s.reel.as_ref().unwrap().view.0) as f64 / f64::from(width);

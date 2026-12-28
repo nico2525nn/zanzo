@@ -29,35 +29,50 @@ fn tidy(dir: &Path) {
 pub fn make(c: &Config, all: &Media, (from, to): (Ticks, Ticks), voice: bool, name: &str) -> Result<PathBuf> {
     let dir = place()?;
     tidy(&dir);
-    let to_file = |m: &Media, path: &Path| -> Result<()> {
-        let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
-        mp4::write(m, &mut w)?;
-        Ok(std::io::Write::flush(&mut w)?)
-    };
-    // 前に渡したファイルは、まだ送っている途中かもしれない。上書きしない
-    let name = zanzo_core::clip::safe_name(name);
-    let names = (1..).map(|n| dir.join(if n == 1 { format!("{name}.mp4") } else { format!("{name} ({n}).mp4") }));
-    let out = names.into_iter().find(|p| !p.exists()).expect("free name");
     let shown = all.slice(from, to)?.pick(voice);
     let limit = u64::from(c.copy_mb) * 1_000_000;
-    if limit == 0 || mp4::written_size(&shown)? <= limit {
-        to_file(&shown, &out)?;
-        return Ok(out);
-    }
+    let fits = limit == 0 || mp4::written_size(&shown)? <= limit;
     // これより粗くすると、見られたものではない
     let secs = zanzo_core::to_secs(shown.duration());
     let mb = c.copy_mb;
-    ensure!(limit as f64 * 8.0 / secs > 350_000.0, "{}", tf!("Too long to fit in {mb} MB. Choose a shorter part.", "長すぎて {mb} MB に収まりません。もう少し短く選んでください。"));
-    // 復号はキーフレームから始まる。その手前からの映像と音を渡し、どこから見せるかを伝える
-    let key = shown.video.start().unwrap_or(shown.start).min(shown.start);
-    let raw = all.slice(key, shown.end)?.pick(voice);
-    let source = dir.join(format!("{}-{:?}.part", std::process::id(), std::thread::current().id()));
-    let r = to_file(&raw, &source).and_then(|()| shrink(&source, &out, shown.start - raw.start, shown.duration(), limit));
-    std::fs::remove_file(&source).ok();
+    ensure!(fits || limit as f64 * 8.0 / secs > 350_000.0, "{}", tf!("Too long to fit in {mb} MB. Choose a shorter part.", "長すぎて {mb} MB に収まりません。もう少し短く選んでください。"));
+    let out = reserve(&dir, &zanzo_core::clip::safe_name(name))?;
+    let r = if fits {
+        write(&shown, &out)
+    } else {
+        // 復号はキーフレームから始まる。その手前からの映像と音を渡し、どこから見せるかを伝える
+        let key = shown.video.start().unwrap_or(shown.start).min(shown.start);
+        let source = out.with_extension("part");
+        let r = all.slice(key, shown.end).map(|m| m.pick(voice)).and_then(|raw| {
+            write(&raw, &source)?;
+            shrink(&source, &out, shown.start - raw.start, shown.duration(), limit)
+        });
+        std::fs::remove_file(&source).ok();
+        r
+    };
     r.inspect_err(|_| {
         std::fs::remove_file(&out).ok();
     })?;
     Ok(out)
+}
+
+fn write(m: &Media, path: &Path) -> Result<()> {
+    let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
+    mp4::write(m, &mut w)?;
+    Ok(std::io::Write::flush(&mut w)?)
+}
+
+/// まだ使っていない名前を、空のファイルで取っておく。前に渡したファイルは、まだ送っている途中かもしれない。
+fn reserve(dir: &Path, name: &str) -> Result<PathBuf> {
+    let mut n = 1;
+    loop {
+        let path = dir.join(if n == 1 { format!("{name}.mp4") } else { format!("{name} ({n}).mp4") });
+        match std::fs::File::create_new(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 /// GPU での作り直しは、別のプロセスに頼む。録画中のプロセスを太らせず、失敗しても巻き込まない。

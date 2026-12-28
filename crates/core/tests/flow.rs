@@ -269,7 +269,10 @@ fn a_clip_can_shrink_and_grow_again_without_losing_or_doubling_data() {
     assert_eq!(frames(&copy.path()).len(), 120);
     c.rename("新しい名前").unwrap();
     c.recut(EPOCH + secs(4.0), EPOCH + secs(6.0), false).unwrap();
-    c.drop_margin().unwrap();
+    // 大文字と小文字だけの違いでも、変えられる
+    c.rename("Name").unwrap();
+    c.rename("name").unwrap();
+    c.rename("新しい名前").unwrap();
     let names: Vec<_> = clip::list(&shelf(&root)).unwrap().iter().map(|c| c.info.name.clone()).collect();
     assert_eq!(names.len(), 2);
     assert!(names.contains(&"新しい名前".to_string()));
@@ -467,7 +470,49 @@ fn clips_survive_a_change_of_folder() {
     assert_eq!(clip::list(&at("two")).unwrap()[0].info, c.info);
 }
 
-/// 一覧が壊れていたら、空とは言わずに知らせる。
+/// 余白のファイルがなくても、動画は開けて、短くできる。広げられないだけ。
+#[test]
+fn a_clip_outlives_its_margin() {
+    let d = Dir::new("bare");
+    let m = open(&sample(&d.0, 6));
+    record(&d.0.join("ring"), &m, 900 * SECOND);
+    let (all, f) = ring::snapshot(&d.0.join("ring"), 900 * SECOND).unwrap();
+    let root = d.0.join("clips");
+    let at = Shelf { clips: root.clone(), data: d.0.clone() };
+    let mut c = Clip::create(&at, new_clip(&all, &f, 1.0, 5.0)).unwrap();
+    fs::remove_dir_all(root.join(".zanzo")).unwrap();
+    assert_eq!(c.media().unwrap().video.samples.len(), 240);
+    c.recut(EPOCH + secs(2.0), EPOCH + secs(4.0), false).unwrap();
+    assert_eq!(frames(&c.path()).len(), 120);
+    assert_eq!(c.media().unwrap().video.samples.len(), 240);
+}
+
+/// 切り直しの途中で落ち、次の起動でドライブが見えなくても、戻ってきたときに何も失っていない。
+#[test]
+fn a_missing_drive_decides_nothing() {
+    let d = Dir::new("away");
+    let m = open(&sample(&d.0, 6));
+    record(&d.0.join("ring"), &m, 900 * SECOND);
+    let (all, f) = ring::snapshot(&d.0.join("ring"), 900 * SECOND).unwrap();
+    let (root, away) = (d.0.join("clips"), d.0.join("away"));
+    let shelf = Shelf { clips: root.clone(), data: d.0.clone() };
+    let mut c = Clip::create(&shelf, new_clip(&all, &f, 2.0, 5.0)).unwrap();
+    fs::copy(d.0.join("clips.db"), d.0.join("old.db")).unwrap();
+    c.recut(EPOCH + secs(3.0), EPOCH + secs(4.0), false).unwrap();
+    // 動画は新しいほうに入れ替わったが、記録は「これから入れ替える」のまま
+    Db::open(&d.0.join("clips.db"), false).unwrap().exec(&format!("ATTACH '{}' AS old;
+        UPDATE cuts SET pending = 1;
+        INSERT INTO cuts SELECT * FROM old.cuts", d.0.join("old.db").display())).unwrap();
+    fs::rename(&root, &away).unwrap();
+    clip::recover(&shelf);
+    fs::rename(&away, &root).unwrap();
+    clip::recover(&shelf);
+    let list = clip::list(&shelf).unwrap();
+    assert!((zanzo_core::to_secs(list[0].to() - list[0].from()) - 1.0).abs() < 0.01);
+    assert_eq!(list[0].media().unwrap().video.samples.len(), 360);
+}
+
+/// 一覧が壊れていたら、空とは言わずに知らせる。それでも、新しいクリップは保存できる。
 #[test]
 fn a_broken_list_is_not_an_empty_one() {
     let d = Dir::new("broken");
@@ -475,6 +520,13 @@ fn a_broken_list_is_not_an_empty_one() {
     assert!(clip::list(&shelf(&d.0)).unwrap().is_empty());
     fs::write(d.0.join(DB), "x".repeat(5000)).unwrap();
     assert!(clip::list(&shelf(&d.0)).is_err());
+    let m = open(&sample(&d.0, 3));
+    record(&d.0.join("ring"), &m, 900 * SECOND);
+    let (all, f) = ring::snapshot(&d.0.join("ring"), 900 * SECOND).unwrap();
+    Clip::create(&shelf(&d.0), new_clip(&all, &f, 1.0, 2.0)).unwrap();
+    assert_eq!(clip::list(&shelf(&d.0)).unwrap().len(), 1);
+    // 壊れたものも、捨てずに残す
+    assert!(fs::read_dir(d.0.join(".zanzo")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("broken-")));
 }
 
 #[test]
@@ -747,6 +799,10 @@ fn steam_clips_get_the_name_of_their_game() {
     assert_eq!(import("clips").done, 1);
     assert_eq!(games(), ["Apex Legends"]);
     assert_eq!(import("clips").already, 1);
+    // 要らないと消したものは、もう一度取り込んでも戻ってこない
+    let at = shelf(&d.0.join("clips"));
+    fs::remove_file(clip::list(&at).unwrap()[0].path()).unwrap();
+    assert_eq!((import("clips").done, clip::list(&at).unwrap().len()), (0, 0));
 }
 
 /// `ZANZO_STEAM_CLIP=<クリップのフォルダ>` を渡すと、実物でも確かめる。

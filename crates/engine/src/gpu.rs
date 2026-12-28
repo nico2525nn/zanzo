@@ -46,13 +46,6 @@ impl Gpu {
     }
 }
 
-/// 縦横比を保って収めた大きさ（偶数）。拡大はしない。
-pub fn fit(width: u32, height: u32, max_height: u32) -> (u32, u32) {
-    let h = height.min(max_height).max(2) & !1;
-    let w = ((u64::from(width) * u64::from(h) + u64::from(height) / 2) / u64::from(height.max(1))) as u32;
-    (((w + 1) & !1).clamp(2, 4096), h)
-}
-
 /// BGRA → NV12。GPU の映像処理回路が縮小と色変換を1回で済ませる。
 pub struct Converter {
     video: ID3D11VideoDevice,

@@ -251,7 +251,8 @@ pub fn plain_name(name: &str) -> String {
 
 /// 全部を調べる。`go` なら、まだのものを取り込む。1本ごとに `step` を呼び、`false` ならやめる。
 pub fn run(steam: &Path, shelf: &Shelf, drift: &Drift, go: bool, only: Option<&str>, mut step: impl FnMut(&Tally) -> bool) -> Result<Tally> {
-    let have: std::collections::HashSet<_> = crate::clip::list(shelf)?.into_iter().filter_map(|c| c.info.origin).collect();
+    // 消したクリップが、次の取り込みで戻ってこないようにする
+    let have = crate::clip::origins(shelf)?;
     let all: Vec<Found> = libraries(steam).iter().flat_map(|l| scan(l)).filter(|f| only.is_none_or(|o| f.id.contains(o))).collect();
     let (old, new): (Vec<_>, Vec<_>) = all.into_iter().partition(|f| have.contains(&format!("steam:{}", f.id)));
     let mut t = Tally { found: new.len(), already: old.len(), ..Default::default() };

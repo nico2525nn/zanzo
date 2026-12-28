@@ -1,7 +1,7 @@
 //! 画面を止めずに行う仕事。別スレッドで行い、結果を画面のスレッドで受け取る。
 
 use crate::{pc, stills};
-use crate::state::{Busy, Origin, Page, Reel, Saved, Sessions, State, Tone};
+use crate::state::{Origin, Page, Reel, Saved, Sessions, State, Tone};
 use crate::keys::{Key, Press};
 use std::path::Path;
 use std::sync::Mutex;
@@ -57,12 +57,18 @@ fn load(s: &mut State, work: impl FnOnce() -> anyhow::Result<Option<Reel>> + Sen
     s.stash();
     s.turn += 1;
     let turn = s.turn;
-    s.busy = Some(Busy::Load);
+    s.loading = true;
     spawn(work, move |s, r| {
         if s.turn == turn {
             s.open(r);
         }
     });
+}
+
+/// 開いているものを片付ける。次のものが出るまで、前の映像を残さない。
+fn close_reel(s: &mut State) {
+    s.stash();
+    s.reel = None;
 }
 
 /// リプレイのページへ移る。開いているものがあれば、そのまま使う。
@@ -84,6 +90,9 @@ pub fn live(s: &mut State) {
 /// 残っている録画のうちの1つを開く。
 pub fn record(s: &mut State, session: Option<u64>) {
     s.go(Page::Edit);
+    if s.saved().is_some() {
+        close_reel(s);
+    }
     let c = s.config.clone();
     load(s, move || {
         // 録画していなければ、残っている分だけを見せる
@@ -128,9 +137,15 @@ pub fn open_clip(s: &mut State, c: Clip) {
         return s.go(Page::Edit);
     }
     s.go(Page::Edit);
+    close_reel(s);
     load(s, move || {
         let (m, f, marks) = (c.media()?, c.info.format.clone(), c.info.marks.clone());
-        Reel::new(Origin::Saved(c), m, f, marks, 0, true).map(Some)
+        let r = Reel::new(Origin::Saved(c), m, f, marks, 0, true).map(Some);
+        if r.is_err() {
+            // 「録画はまだありません」と出しても、分からない
+            post(library);
+        }
+        r
     });
 }
 
@@ -139,7 +154,7 @@ pub fn save(s: &mut State, as_new: bool) {
     if !s.usable() {
         return;
     }
-    let Some(r) = s.reel.as_ref().filter(|_| s.busy.is_none()) else { return };
+    let Some(r) = s.reel.as_ref().filter(|_| !s.saving) else { return };
     let (origin, from, to, voice) = (r.origin.clone(), r.from, r.to, r.voice);
     let (media, format, marks, c) = (r.media.clone(), r.format.clone(), r.marks.clone(), s.config.clone());
     let recut = matches!(origin, Origin::Saved(_)) && !as_new;
@@ -147,7 +162,8 @@ pub fn save(s: &mut State, as_new: bool) {
     if !as_new && !r.changed() {
         return;
     }
-    s.busy = Some(Busy::Save);
+    s.saving = true;
+    let key = r.key();
     let range = s.take_range();
     let work = move || -> anyhow::Result<Clip> {
         match origin {
@@ -172,21 +188,27 @@ pub fn save(s: &mut State, as_new: bool) {
         r
     };
     spawn(work, move |s, r| {
-        s.busy = None;
+        s.saving = false;
         match r {
             Ok(c) => {
                 s.say(tr("Saved", "保存しました"), Tone::Good);
-                match s.reel.as_mut().map(|r| (&r.origin, &mut r.saved)) {
+                // 切り直したら、一覧の絵も変わる
+                s.covers.remove(&c.id);
+                // 待っている間に、別のものを開いていれば触らない
+                let Some(r) = s.reel.as_mut().filter(|r| r.key() == key) else { return };
+                match &mut r.origin {
                     // 保存した範囲を覚え、同じものを2回保存しない
-                    Some((Origin::Live, saved)) => *saved = Some(Saved { from, to, voice }),
+                    Origin::Live => r.saved = Some(Saved { from, to, voice }),
                     // 別に保存したら、できたほうを開く。元のクリップを続けて切ってしまわないように
-                    Some((Origin::Saved(o), _)) if as_new || o.id == c.id => {
-                        s.reel = None;
+                    Origin::Saved(_) if as_new => {
                         if s.page == Page::Edit {
                             open_clip(s, c);
+                        } else {
+                            s.reel = None;
                         }
                     }
-                    _ => {}
+                    // 開いている中身は変わらない。保存中に動かした範囲も、再生も、そのまま続ける
+                    Origin::Saved(o) => *o = c,
                 }
             }
             Err(e) => {
@@ -229,9 +251,7 @@ fn copy_made(s: &mut State, make: impl FnOnce() -> anyhow::Result<std::path::Pat
     s.say(tr("Copying…", "コピーしています…"), Tone::Good);
     let work = move || {
         let r = make().and_then(|p| {
-            if !pc::TRIAL {
-                share::copy(&p)?;
-            }
+            pc::copy(&p)?;
             Ok(std::fs::metadata(p)?.len())
         });
         // ゲームに戻った後で終わることもあるので、結果は音でも知らせる
@@ -252,10 +272,10 @@ fn copy_made(s: &mut State, make: impl FnOnce() -> anyhow::Result<std::path::Pat
 
 /// 自分の声を入れる・抜く。
 pub fn toggle_voice(s: &mut State) {
-    let Some(r) = s.reel.as_mut().filter(|r| r.has_voice() && s.busy.is_none()) else { return };
+    let Some(r) = s.reel.as_mut().filter(|r| r.has_voice() && !s.saving) else { return };
     let only_voice = !r.changed();
     let voice = !r.voice;
-    if let Err(e) = r.set_voice(voice) {
+    if let Err(e) = r.restart(voice) {
         return s.say(format!("{e:#}"), Tone::Bad);
     }
     match r.origin {
@@ -282,7 +302,7 @@ pub fn library(s: &mut State) {
         s.listing = false;
         match r {
             // 閉じた後に届いたら、もう要らない
-            Ok(v) if s.page == Page::Library => s.clips = v,
+            Ok(v) if s.page == Page::Library => s.list(v),
             Ok(_) => {}
             Err(e) => s.say(format!("{e:#}"), Tone::Bad),
         }
@@ -295,7 +315,11 @@ pub fn library(s: &mut State) {
 }
 
 pub fn delete(s: &mut State) {
-    s.doomed = false;
+    s.confirming_delete = false;
+    // 書き換えている途中で消すと、できあがったファイルがまた現れる
+    if s.saving {
+        return s.say(tr("Still saving. Try again when it is done.", "保存しています。終わってから、もう一度押してください。"), Tone::Bad);
+    }
     let Some(c) = s.saved().cloned() else { return };
     let id = c.id.clone();
     spawn(move || pc::trash(&c.files()), move |s, r| match r {
@@ -357,7 +381,7 @@ pub fn covers(s: &mut State) {
     let work = move || {
         let one = |c: &Clip| {
             let m = c.media().ok()?;
-            stills::make(&m, &[c.from() + (c.to() - c.from()) * 2 / 5], 480).pop()?
+            stills::make(&m, &[c.from() + (c.to() - c.from()) * 2 / 5], 640).pop()?
         };
         clips.iter().map(|c| (c.id.clone(), one(c))).collect::<Vec<_>>()
     };
@@ -488,6 +512,11 @@ pub fn capture(s: &mut State, e: &Press) {
             if bare {
                 return s.say(tr("Add Ctrl, Alt or Win", "Ctrl・Alt・Win のどれかと組み合わせてください"), Tone::Bad);
             }
+            // 録画側は、ゲームの外では登録を確かめるだけなので、重なりに気づけない
+            if Action::ALL.into_iter().any(|a| a != action && s.draft.keys.get(a).eq_ignore_ascii_case(&words)) {
+                let k = zanzo_pc::key_label(&words);
+                return s.say(tf!("{k} is already used by Zanzo", "{k} は、Zanzo の別の操作に使っています"), Tone::Bad);
+            }
             words
         }
     };
@@ -497,26 +526,30 @@ pub fn capture(s: &mut State, e: &Press) {
     apply(s);
 }
 
+/// 前面のプログラムを、録ることにする。
 pub fn add_game(s: &mut State) {
-    let Some(g) = s.guest.take() else { return };
-    games::accept(&mut s.draft, &g.path, &g.name);
-    s.playing = Some(g);
+    let Some(f) = s.front.clone() else { return };
+    games::accept(&mut s.draft, &f.path, &f.name);
     apply(s);
 }
 /// 自動で見つかったゲームを、録らないことにする。
 pub fn refuse_game(s: &mut State) {
-    let Some(g) = s.playing.take() else { return };
-    games::refuse(&mut s.draft, &g.path, &g.name);
-    s.guest = Some(g);
+    let Some(f) = s.front.clone() else { return };
+    games::refuse(&mut s.draft, &f.path, &f.name);
+    apply(s);
+}
+/// 利用者が決めたゲームを、一覧から外す。
+pub fn forget_game(s: &mut State, exe: &str) {
+    s.draft.games.retain(|g| g.exe != exe);
     apply(s);
 }
 
 /// 変えた順に1つずつ書く。追い越されると、古い内容で上書きしてしまう。
 ///
 /// 中身は、録画側が最後に受け入れた設定。だめだったときは、ここへ戻す。
-static ORDER: Mutex<Option<Config>> = Mutex::new(None);
+static ACCEPTED: Mutex<Option<Config>> = Mutex::new(None);
 pub fn forget_accepted() {
-    *ORDER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *ACCEPTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 static LATEST: AtomicUsize = AtomicUsize::new(0);
 
@@ -525,7 +558,7 @@ fn settle(s: &mut State, c: Config) {
     let n = LATEST.fetch_add(1, Relaxed) + 1;
     paths::use_language(c.language);
     let work = move || {
-        let mut accepted = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        let mut accepted = ACCEPTED.lock().unwrap_or_else(|e| e.into_inner());
         let old = accepted.get_or_insert(old).clone();
         // 後の変更が待っているなら、そちらに全部入っている
         if LATEST.load(Relaxed) != n {

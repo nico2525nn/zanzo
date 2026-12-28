@@ -31,6 +31,7 @@ pub fn listen(s: &Shared, out: &Sender<Item>, kbps: u32, game: Option<u32>, mic:
     s.audio.set(Health::Good);
     let (mut heard, mut looked, mut retried) = (origin, origin, origin);
     while !s.stopped() {
+        s.beat(Part::Audio);
         // 音は10msごとに届き、Windows は3つ（30ms）しか取っておいてくれない。大きなバッファを頼んでも変わらない。
         // 起きる回数を減らそうと間を空けると抜け落ちるので、来るたびに受け取る
         let n = sound.read(100, |b, data| {
@@ -162,7 +163,13 @@ impl Voice {
     fn new(s: &Shared, kbps: u32, origin: Ticks) -> Result<Self> {
         let (tx, mic) = sync_channel(64);
         let state = s.mic.clone();
-        thread("mic", THREAD_PRIORITY_HIGHEST, move || hear(&state, &tx))?;
+        thread("mic", THREAD_PRIORITY_HIGHEST, move || {
+            // 内部エラーで終わっても、受け取る側がいる間は続ける
+            while std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hear(&state, &tx))).is_err() {
+                state.set(Health::Restarting);
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        })?;
         Ok(Self { mic, state: s.mic.clone(), place: Aligner::new(origin), aac: AudioEncoder::new(kbps)?, game: Default::default(), mine: Vec::new() })
     }
     fn mix(&mut self, game: &[i16], end: Ticks, out: impl FnMut(u64, &[u8])) -> Result<()> {

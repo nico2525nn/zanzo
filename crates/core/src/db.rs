@@ -32,6 +32,8 @@ unsafe extern "C" {
 }
 
 const OK: c_int = 0;
+const CORRUPT: c_int = 11;
+const NOT_A_DB: c_int = 26;
 const ROW: c_int = 100;
 const DONE: c_int = 101;
 const NULL: c_int = 5;
@@ -81,6 +83,16 @@ impl<'a> From<&'a Option<String>> for Value<'a> {
 
 pub struct Db(Conn);
 
+/// 一覧のファイル自体が壊れている。
+#[derive(Debug)]
+pub struct Broken(String);
+impl std::fmt::Display for Broken {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "sqlite: {}", self.0)
+    }
+}
+impl std::error::Error for Broken {}
+
 impl Db {
     /// `create` でなければ、ファイルがないときは失敗する。
     pub fn open(path: &Path, create: bool) -> Result<Db> {
@@ -98,7 +110,12 @@ impl Db {
             return Ok(());
         }
         ensure!(!self.0.is_null(), "sqlite: out of memory");
-        bail!("sqlite: {}", unsafe { CStr::from_ptr(sqlite3_errmsg(self.0)) }.to_string_lossy())
+        let why = unsafe { CStr::from_ptr(sqlite3_errmsg(self.0)) }.to_string_lossy().into_owned();
+        // 上の桁は、細かい理由
+        if [CORRUPT, NOT_A_DB].contains(&(r & 0xff)) {
+            return Err(Broken(why).into());
+        }
+        bail!("sqlite: {why}")
     }
 
     /// 値のいらない文を、いくつでも続けて行う。

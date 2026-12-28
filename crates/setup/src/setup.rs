@@ -81,8 +81,8 @@ fn install(quiet: bool) -> Result<()> {
             (tr("Install Zanzo?", "Zanzo を入れますか？").to_string(), tr("Install", "入れる"))
         };
         let text = tr(
-            "Zanzo keeps the last minutes of your game, ready to clip.\n\nIt records everything you hear, including voice chat. Recordings stay on this PC.",
-            "ゲームの直前の数分から数十分を残して、いつでも切り抜けるようにします。\n\nボイスチャットも含めて、聞こえている音が全部入ります。録画はこの PC の外へは出ません。",
+            "Zanzo keeps the last minutes of your game, ready to clip.\n\nIt records the game's own sound. Recordings stay on this PC.",
+            "ゲームの直前の数分から数十分を残して、いつでも切り抜けるようにします。\n\n録るのはゲームの音だけです。録画はこの PC の外へは出ません。",
         );
         match ask(&title, text, button, Some((tr("Start with Windows", "Windows の起動時に始める"), startup))) {
             None => return Ok(()),
@@ -99,18 +99,19 @@ fn install(quiet: bool) -> Result<()> {
     for (name, data) in &files {
         fs::write(part(name), data).inspect_err(|_| clean()).with_context(|| format!("{}: {}", tr("Cannot write to", "書けません"), to.display()))?;
     }
-    let was_running = !running(&to)?.is_empty();
-    stop(&to)?;
-    if let Err(e) = swap(&to, &files) {
+    let was_running = running(&to).is_ok_and(|p| !p.is_empty());
+    if let Err(e) = stop(&to).and_then(|()| swap(&to, &files)) {
         // 新旧が混ざったままにしない。前の版に戻して、動かし直す
         clean();
-        if was_running {
+        if was_running && running(&to).is_ok_and(|p| p.is_empty()) {
             start(&to.join("zanzo.exe")).ok();
         }
         return Err(e);
     }
-    register(&to, files.iter().map(|f| f.1.len()).sum::<usize>())?;
     let exe = to.join("zanzo.exe");
+    // 先に動かす。この後の登録ができなくても、録画は止まったままにならない
+    start(&exe)?;
+    register(&to, files.iter().map(|f| f.1.len()).sum::<usize>())?;
     let run = CURRENT_USER.create(RUN)?;
     if startup {
         run.set_string("Zanzo", format!("\"{}\"", exe.display()))?;
@@ -118,14 +119,13 @@ fn install(quiet: bool) -> Result<()> {
         run.remove_value("Zanzo").ok();
     }
     link_to(&exe, &shortcut()?)?;
-    start(&exe)?;
     if !quiet {
         let c = paths::config().unwrap_or_default();
         let (n, open) = (c.last_seconds, zanzo_pc::key_label(&c.keys.overlay));
         let save = zanzo_pc::key_label(&c.keys.save_last);
         let text = tf!(
-            "Steam, Epic and Riot games are recorded automatically. For any other game, open Zanzo in it once and choose Record.\nEverything you hear is recorded, including voice calls. You can change this in Settings.\n\n{save}   save the last {n} seconds (in a game)\n{open}   open Zanzo to pick, save or copy any part",
-            "Steam・Epic・Riot のゲームは自動で録画します。他のゲームは、その中で一度 Zanzo を開いて「録画する」を選んでください。\n鳴っている音は、通話の声も含めて録れます。設定で変えられます。\n\n{save}   直前{n}秒を保存（ゲーム中）\n{open}   画面を開いて、好きな所を保存・コピー"
+            "Steam, Epic and Riot games are recorded automatically. For any other game, open Zanzo in it once and choose Record.\nOnly the game's sound is recorded, not calls or music. You can change this in Settings.\n\n{save}   save the last {n} seconds (in a game)\n{open}   open Zanzo to pick, save or copy any part",
+            "Steam・Epic・Riot のゲームは自動で録画します。他のゲームは、その中で一度 Zanzo を開いて「録画する」を選んでください。\n録るのはゲームの音だけで、通話や音楽は入りません。設定で変えられます。\n\n{save}   直前{n}秒を保存（ゲーム中）\n{open}   画面を開いて、好きな所を保存・コピー"
         );
         tell(tr("Zanzo is running", "Zanzo が動いています"), &text, None);
     }
@@ -201,18 +201,19 @@ fn swap(to: &Path, files: &[(String, Vec<u8>)]) -> Result<()> {
     let mut done = Vec::new();
     let r = files.iter().try_for_each(|(name, _)| {
         let (now, new, old) = (to.join(name), to.join(format!("{name}.new")), to.join(format!("{name}.old")));
-        fs::remove_file(&old).ok();
+        // 前の更新が途中で終わっていれば、残っているのは前の版だけ
         if now.exists() {
+            fs::remove_file(&old).ok();
             replace(&now, &old)?;
         }
         done.push((now.clone(), old));
         replace(&new, &now)
     });
     for (now, old) in &done {
-        if r.is_err() && old.exists() {
-            replace(old, now).ok();
+        // 戻せなかったら、前の版を消さずに残す
+        if r.is_ok() || !old.exists() || replace(old, now).is_ok() {
+            fs::remove_file(old).ok();
         }
-        fs::remove_file(old).ok();
     }
     r
 }
