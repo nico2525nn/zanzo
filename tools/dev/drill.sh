@@ -22,3 +22,4 @@ ssh $Q $H "cd $D && tar -cf - out" | tar -xf - -C target/drill --strip-component
 sed 's/^\xef\xbb\xbf//' target/drill/log.txt
 for f in target/drill/*.bmp; do ffmpeg -nostdin -v error -y -i "$f" "${f%.bmp}.png" && rm "$f"; done
 ssh $Q $H "rd /s /q $D" >/dev/null 2>&1 || true
+! grep -q 不合格 target/drill/log.txt

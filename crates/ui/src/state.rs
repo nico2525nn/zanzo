@@ -423,6 +423,8 @@ pub struct State {
     pub days: Vec<Day>,
     /// 一覧を読んでいる途中。
     pub listing: bool,
+    /// 一覧を読んだ回数。
+    pub list_turn: u32,
     /// 一覧の絵。作っている間と、作れなかったものは `None`。
     pub covers: HashMap<String, Option<Picture>>,
     pub making_covers: bool,
@@ -437,6 +439,8 @@ pub struct State {
     pub unread: Option<String>,
     /// 開くものを読んでいる途中。
     pub loading: bool,
+    /// 読んでいるのは、保存済みのクリップ。
+    pub opening_clip: bool,
     /// 保存や切り直しの途中。ファイルを書き換えているので、その間は消したり、重ねて保存したりしない。
     pub saving: bool,
     /// コピーを作っている途中。保存や切り直しとは、互いに待たない。
@@ -470,6 +474,7 @@ impl State {
             clips: Vec::new(),
             days: Vec::new(),
             listing: false,
+            list_turn: 0,
             covers: HashMap::new(),
             making_covers: false,
             visible: 0..0,
@@ -480,6 +485,7 @@ impl State {
             shown: false,
             unread: None,
             loading: false,
+            opening_clip: false,
             saving: false,
             copying: false,
             kept: recall().unwrap_or_default(),

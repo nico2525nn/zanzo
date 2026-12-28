@@ -297,7 +297,8 @@ mod outside {
             std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn()?;
         }
         Ok(())
-    }}
+    }
+}
 #[cfg(all(windows, not(feature = "snap")))]
 pub use outside::*;
 

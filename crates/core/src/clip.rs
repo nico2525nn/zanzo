@@ -263,6 +263,15 @@ impl Clip {
         self.settle()
     }
 
+    /// 今の内容を読み直したもの。切り直しや改名の途中なら、終わるのを待つ。
+    ///
+    /// 一覧にあるものは、並べた時点の内容。そのまま開くと、入れ替わった動画を古い範囲で読んでしまう。
+    pub fn latest(mut self) -> Result<Clip> {
+        let _lock = self.shelf.lock()?;
+        self.refresh()?;
+        Ok(self)
+    }
+
     /// このクリップが使っている容量（余白を含む）。
     pub fn bytes(&self) -> (u64, u64) {
         let size = |p: PathBuf| fs::metadata(p).map_or(0, |m| m.len());

@@ -90,6 +90,7 @@ pub fn live(s: &mut State) {
 /// 残っている録画のうちの1つを開く。
 pub fn record(s: &mut State, session: Option<u64>) {
     s.go(Page::Edit);
+    s.opening_clip = false;
     if s.saved().is_some() {
         close_reel(s);
     }
@@ -138,9 +139,12 @@ pub fn open_clip(s: &mut State, c: Clip) {
     }
     s.go(Page::Edit);
     close_reel(s);
+    s.opening_clip = true;
     load(s, move || {
-        let (m, f, marks) = (c.media()?, c.info.format.clone(), c.info.marks.clone());
-        let r = Reel::new(Origin::Saved(c), m, f, marks, 0, true).map(Some);
+        let r = c.latest().and_then(|c| {
+            let (m, f, marks) = (c.media()?, c.info.format.clone(), c.info.marks.clone());
+            Reel::new(Origin::Saved(c), m, f, marks, 0, true).map(Some)
+        });
         if r.is_err() {
             // 「録画はまだありません」と出しても、分からない
             post(library);
@@ -194,6 +198,7 @@ pub fn save(s: &mut State, as_new: bool) {
                 s.say(tr("Saved", "保存しました"), Tone::Good);
                 // 切り直したら、一覧の絵も変わる
                 s.covers.remove(&c.id);
+                relist(s);
                 // 待っている間に、別のものを開いていれば触らない
                 let Some(r) = s.reel.as_mut().filter(|r| r.key() == key) else { return };
                 match &mut r.origin {
@@ -236,6 +241,7 @@ pub fn copy(s: &mut State) {
 pub fn copy_clip(s: &mut State, clip: Clip) {
     let c = s.config.clone();
     copy_made(s, move || {
+        let clip = clip.latest()?;
         // 上限に収まっているなら、そのファイル自体を渡す
         if c.copy_mb == 0 || clip.info.shown_bytes() <= u64::from(c.copy_mb) * 1_000_000 {
             return Ok(clip.path());
@@ -290,15 +296,17 @@ pub fn toggle_voice(s: &mut State) {
     }
 }
 
-pub fn library(s: &mut State) {
-    s.go(Page::Library);
-    // 設定が読めないと、保存先が分からない
-    if !s.usable() {
-        return;
-    }
+/// 一覧を読む。
+fn list(s: &mut State) {
     let c = s.config.clone();
+    s.list_turn += 1;
+    let turn = s.list_turn;
     s.listing = true;
-    spawn(move || clip::list(&paths::shelf(&c)?), |s, r| {
+    spawn(move || clip::list(&paths::shelf(&c)?), move |s, r| {
+        // 後から頼んだほうが新しい
+        if s.list_turn != turn {
+            return;
+        }
         s.listing = false;
         match r {
             // 閉じた後に届いたら、もう要らない
@@ -307,6 +315,21 @@ pub fn library(s: &mut State) {
             Err(e) => s.say(format!("{e:#}"), Tone::Bad),
         }
     });
+}
+/// 一覧を見ているなら、読み直す。保存や改名が、一覧を開いた後に終わることがある。
+fn relist(s: &mut State) {
+    if s.page == Page::Library {
+        list(s);
+    }
+}
+
+pub fn library(s: &mut State) {
+    s.go(Page::Library);
+    // 設定が読めないと、保存先が分からない
+    if !s.usable() {
+        return;
+    }
+    list(s);
     if !s.import.scanned && !s.import.running {
         s.import.scanned = true;
         let c = s.config.clone();
@@ -343,6 +366,7 @@ pub fn rename(s: &mut State, name: String) {
             if let Some(Origin::Saved(o)) = s.reel.as_mut().map(|r| &mut r.origin).filter(|o| matches!(o, Origin::Saved(x) if x.id == c.id)) {
                 *o = c;
             }
+            relist(s);
         }
         Err(e) => s.say(format!("{e:#}"), Tone::Bad),
     });

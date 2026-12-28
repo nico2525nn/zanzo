@@ -27,7 +27,14 @@ pub fn asked() -> bool {
     true
 }
 
+/// 普段のクリップや設定に触らないよう、試験用の置き場所があるときだけ動かす。
+fn ensure_apart() -> Result<()> {
+    anyhow::ensure!(std::env::var_os("ZANZO_HOME").is_some(), "ZANZO_HOME is not set");
+    Ok(())
+}
+
 fn snap(out: &str, scene: &str, scale: f32, hover: Option<String>, scroll: Option<f32>) -> Result<()> {
+    ensure_apart()?;
     if scene == "drill" {
         return drill(out, scale);
     }

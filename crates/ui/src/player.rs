@@ -50,7 +50,12 @@ mod win {
                     n.code.store(two, Relaxed);
                     n.failed.store(one.max(1) as i32, Relaxed);
                 }
-                // 音か映像の片方だけが出せない（ヘッドホンを抜いたなど）。もう片方は続いている
+                // 映像を復号できない。音だけ鳴る黒い画面にせず、理由を出す
+                MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR if one as i32 == MF_MEDIA_ENGINE_STREAMTYPE_FAILED_VIDEO.0 => {
+                    n.code.store(two, Relaxed);
+                    n.failed.store(MF_MEDIA_ENGINE_ERR_DECODE.0, Relaxed);
+                }
+                // 音だけが出せない（ヘッドホンを抜いたなど）。映像は続いている
                 MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR => zanzo_pc::log("ui", &format!("player: a stream stopped ({one}, {two:#x})")),
                 _ => return Ok(()),
             }

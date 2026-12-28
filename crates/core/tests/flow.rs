@@ -686,6 +686,29 @@ fn sound_that_starts_late_is_kept() {
     assert_eq!(all.video.samples.len(), 540);
 }
 
+/// 音の取り込みが止まっていた間は、無音になる。後ろの音は、詰まらずに元の時刻で鳴る。
+#[test]
+fn lost_sound_becomes_silence() {
+    let d = Dir::new("gap");
+    // 録画側と同じ、ステレオの音で
+    let m = open(&encode(&d.0, 10, &["-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-bf", "0", "-ac", "2"]));
+    let all: Vec<_> = tracks(&m).into_iter().filter(|(v, s)| *v || !(33 * SECOND / 10..67 * SECOND / 10).contains(&s.pts)).collect();
+    let format = Format { video_entry: m.video.entry.clone(), audio_entry: m.audio.as_ref().unwrap().entry.clone(), audio_rate: 48_000, width: 320, height: 180, ..Default::default() };
+    record_as(&d.0.join("ring"), 1, &m, &all, &format, 900 * SECOND);
+    let (got, _) = ring::snapshot(&d.0.join("ring"), 900 * SECOND).unwrap();
+    let a = &got.audio.as_ref().unwrap().samples;
+    assert!(a.windows(2).all(|w| w[1].pts - w[0].end() < SECOND / 50));
+    let p = d.0.join("gap.mp4");
+    save(&got, &p);
+    // 時刻を見ずに、音をただつないだもの。それでも光とそろっている
+    let pcm = ffmpeg(&["-i", p.to_str().unwrap(), "-map", "0:a", "-ac", "1", "-ar", "48000", "-f", "s16le", "-"]);
+    assert!((pcm.len() as f64 / 96_000.0 - 10.0).abs() < 0.1, "{}", pcm.len() as f64 / 96_000.0);
+    let (light, sound) = beats(&p);
+    assert_eq!(light.len(), 10);
+    assert!(sound.len() == 7 || sound.len() == 6, "{sound:?}");
+    assert!(sound.iter().all(|s| light.iter().any(|l| (l - s).abs() < 0.03)), "{light:?} {sound:?}");
+}
+
 /// 絵が止まっている間も、頼んだ長さが返り、止まった絵が見える。
 #[test]
 fn a_still_picture_is_held() {

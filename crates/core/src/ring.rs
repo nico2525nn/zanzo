@@ -271,11 +271,35 @@ fn join(sources: Vec<Source>, segments: Vec<(u32, (Format, u64, Vec<Row>))>) -> 
         for (a, slot) in [(audio, &mut m.audio), (voiced, &mut m.voiced)] {
             let mut a = a;
             a.samples.retain(|s| s.end() > m.start);
+            quiet_gaps(&mut a, &mut m.sources);
             m.end = m.end.max(a.end().unwrap_or(m.end));
             *slot = Some(a).filter(|a| !a.samples.is_empty());
         }
     }
     Ok((m, format))
+}
+
+/// 音の途切れた所に、無音を入れる。間を空けたままにすると、後ろの音が前へ詰まる再生ソフトがある。
+fn quiet_gaps(a: &mut Track, sources: &mut Vec<Source>) {
+    /// 48kHz ステレオの AAC-LC の、無音の1つ分（1024サンプル）と、その形式の印。
+    const SILENCE: [u8; 6] = [0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c];
+    const FORMAT: [u8; 2] = [0x11, 0x90];
+    const LONG: Ticks = 1024 * SECOND / 48_000;
+    if !a.entry.windows(2).any(|w| w == FORMAT) {
+        return;
+    }
+    let source = sources.len() as u32;
+    let mut out: Vec<Sample> = Vec::with_capacity(a.samples.len());
+    for s in &a.samples {
+        while let Some(end) = out.last().map(Sample::end).filter(|end| s.pts - end > LONG / 2) {
+            out.push(Sample { source, offset: 0, size: SILENCE.len() as u32, pts: end, dts: end, duration: LONG, key: true });
+        }
+        out.push(*s);
+    }
+    if out.len() > a.samples.len() {
+        sources.push(Arc::new(SILENCE.to_vec()));
+        a.samples = out;
+    }
 }
 
 /// 書いたファイル。

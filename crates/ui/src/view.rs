@@ -139,8 +139,10 @@ fn top(s: &State, ui: &mut Ui) {
         Some(c) => clip_bar(s, c, ui, x.x - 20.0),
         None => {
             aside(s, ui);
+            // クリップを読んでいる間に、「リプレイ」へ移ったように見せない
+            let now = if s.page == Page::Edit && s.loading && s.opening_clip { Page::Library } else { s.page };
             let items = [(tr("Replay", "リプレイ"), Page::Edit), (tr("Clips", "クリップ"), Page::Library), (tr("Settings", "設定"), Page::Settings)];
-            segmented(ui, "tabs", rect((PANEL.0 - 330.0) / 2.0, 10.0, 330.0, 32.0), &items.map(|(name, p)| (name, s.page == p)), |s, i| match i {
+            segmented(ui, "tabs", rect((PANEL.0 - 330.0) / 2.0, 10.0, 330.0, 32.0), &items.map(|(name, p)| (name, p == now)), |s, i| match i {
                 0 => work::replay(s),
                 1 => work::library(s),
                 _ => s.go(Page::Settings),
