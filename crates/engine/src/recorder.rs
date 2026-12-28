@@ -32,6 +32,8 @@ const ENOUGH: [u64; 2] = [60, 100];
 
 /// スレッドがこれだけ長く応えなければ、固まったとみなす。
 const HUNG: Ticks = 15 * SECOND;
+/// これだけ応えなければ、まだ作り直さないが、調子がよいとは言わない。その間に保存したものを、成功したと思わせないため。
+const SLOW: Ticks = 3 * SECOND;
 /// この間に何度も止まったら、そのたびに直っていても知らせる。
 const OFTEN: (Ticks, usize) = (300 * SECOND, 3);
 
@@ -174,6 +176,13 @@ impl Shared {
     pub fn stopped(&self) -> bool {
         self.stop.load(Relaxed)
     }
+    /// 最後に動いてからの時間。始まる前は 0。
+    fn silence(&self, part: Part) -> Ticks {
+        match self.beats[part as usize].load(Relaxed) {
+            0 => 0,
+            at => clock::now() - at,
+        }
+    }
     /// 固まっていないことを示す。
     pub fn beat(&self, part: Part) {
         self.beats[part as usize].store(clock::now(), Relaxed);
@@ -274,21 +283,19 @@ impl Recorder {
         Ok(Flushing(rx))
     }
 
-    /// 続けられなくなったスレッドがあれば、その理由。録画ごと始め直すしかない。
-    pub fn broken(&self) -> Option<String> {
+    /// 続けられなくなったスレッドがあれば、その理由と、確かか。録画ごと始め直すしかない。
+    pub fn broken(&self) -> Option<(String, bool)> {
         if self.gave_up() {
             return None;
         }
         // 止めていないのに終わっているのは、内部エラー
         if self.threads.iter().any(JoinHandle::is_finished) {
-            return Some(tr("Recording stopped because of an internal error", "内部エラーで録画が止まりました").into());
+            return Some((tr("Recording stopped because of an internal error", "内部エラーで録画が止まりました").into(), true));
         }
-        let hung = |p: Part| {
-            let at = self.shared.beats[p as usize].load(Relaxed);
-            at != 0 && clock::now() - at > HUNG
-        };
+        let hung = |p: Part| self.shared.silence(p) > HUNG;
         let what = [(Part::Disk, tr("the disk", "ディスク")), (Part::Video, tr("the video", "映像")), (Part::Audio, tr("the audio", "音"))].into_iter().find(|x| hung(x.0))?.1;
-        Some(tf!("Recording stopped: {what} is not responding", "録画が止まりました（{what}が応えません）"))
+        // スリープから戻った直後は、どのスレッドもしばらく動いていなかったように見える
+        Some((tf!("Recording stopped: {what} is not responding", "録画が止まりました（{what}が応えません）"), false))
     }
 
     /// 録画の大きさより、窓がずっと大きくなっているか。
@@ -314,11 +321,12 @@ impl Recorder {
         let s = &self.shared;
         let size = s.size.load(Relaxed);
         let (first, last) = (s.first.load(Relaxed), s.last.load(Relaxed));
+        let state = |lamp: &Lamp, part| if lamp.get() == Health::Good && s.silence(part) > SLOW { Health::Restarting } else { lamp.get() };
         Status {
             recording: true,
             game: self.game.clone(),
-            video: s.video.get(),
-            audio: s.audio.get(),
+            video: state(&s.video, Part::Video),
+            audio: state(&s.audio, Part::Audio),
             mic: s.mic.get(),
             width: (size >> 32) as u32,
             height: size as u32,

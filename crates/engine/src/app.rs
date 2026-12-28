@@ -451,9 +451,8 @@ fn mind(mut a: MutexGuard<App>) {
         }
         return;
     }
-    // スリープから戻った直後は、どのスレッドもしばらく動いていなかったように見える
     a.broken = if broken.is_some() { a.broken + 1 } else { 0 };
-    if let Some(why) = broken.filter(|_| a.broken >= 3) {
+    if let Some((why, _)) = broken.filter(|(_, sure)| *sure || a.broken >= 3) {
         retire(&mut a);
         return fail(a, why, 2);
     }
