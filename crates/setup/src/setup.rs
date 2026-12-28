@@ -220,8 +220,12 @@ fn swap(to: &Path, files: &[(String, Vec<u8>)]) -> Result<()> {
 
 /// 動いている Zanzo を終わらせる。書きかけの保存は待つ。
 fn stop(from: &Path) -> Result<()> {
-    // 固まっていて返事が来ないこともあるので、ここでは待たない
-    std::thread::spawn(|| link::ask(&Request::Quit));
+    // 頼み方は版によって違うかもしれないので、入っている版の道具で頼む。固まっていて返事が来ないこともあるので、待たない
+    use std::os::windows::process::CommandExt;
+    let cli = std::process::Command::new(from.join("zanzo-cli.exe")).arg("quit").creation_flags(CREATE_NO_WINDOW.0).spawn();
+    if cli.is_err() {
+        std::thread::spawn(|| link::ask(&Request::Quit));
+    }
     let started = Instant::now();
     loop {
         let left = running(from)?;

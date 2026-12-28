@@ -123,6 +123,25 @@ impl Shelf {
         ensure!(version.first().is_none_or(|v| *v <= VERSION), "{}", tr("This list of clips was made by a newer Zanzo", "クリップの一覧が、新しい Zanzo のものです"));
         Ok(db)
     }
+    /// 壊れた一覧を作り直す。壊れたものは名前を変えて残し、読める行だけを新しいほうへ移す。
+    fn rescue(&self) -> Result<()> {
+        let list = self.data.join("clips.db");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let old = list.with_extension(format!("broken-{now}.db"));
+        crate::replace(&list, &old)?;
+        fs::remove_file(self.data.join("clips.db-journal")).ok();
+        // まとめて読むと、壊れた所で全部が止まる。1行ずつ読む
+        let Ok(broken) = Db::open(&old, false) else { return Ok(()) };
+        let most = broken.rows("SELECT max(rowid) FROM clips", &[], |r| r.int(0)).ok().and_then(|v| v.first().copied()).unwrap_or(10_000);
+        let new = self.db(true)?;
+        for n in 1..=most {
+            let row = broken.rows(&format!("{LOAD} WHERE clips.rowid = ?"), &[Value::Int(n)], |r| Clip::read(self, r));
+            if let Some(c) = row.ok().and_then(|v| v.into_iter().next()) {
+                c.write(&new)?;
+            }
+        }
+        Ok(())
+    }
     /// クリップを書き換える間の鍵。別のプロセスや、作業中の一覧表示と行き違わないようにする。
     fn lock(&self) -> Result<File> {
         fs::create_dir_all(&self.data)?;
@@ -324,17 +343,17 @@ impl Clip {
         };
         Clip { id: r.text(0), info, shelf: Shelf { clips: r.text(29).into(), data: shelf.data.clone() } }
     }
-    /// 途中で失敗したら、何も変わらない。
     fn store(&self) -> Result<()> {
-        let db = self.shelf.db(true).or_else(|e| {
-            // 一覧が壊れても、保存は続けられるようにする。壊れたものは、名前を変えて残す
-            if e.downcast_ref::<Broken>().is_none() {
-                return Err(e);
-            }
-            let (list, now) = (self.shelf.data.join("clips.db"), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
-            crate::replace(&list, &list.with_extension(format!("broken-{now}.db")))?;
-            self.shelf.db(true)
-        })?;
+        let r = self.shelf.db(true).and_then(|db| self.write(&db));
+        // 一覧が壊れても、保存は続けられるようにする
+        if r.as_ref().is_err_and(|e| e.downcast_ref::<Broken>().is_some()) {
+            self.shelf.rescue()?;
+            return self.write(&self.shelf.db(true)?);
+        }
+        r
+    }
+    /// 途中で失敗したら、何も変わらない。
+    fn write(&self, db: &Db) -> Result<()> {
         db.exec("BEGIN IMMEDIATE")?;
         db.exec(TABLES)?;
         db.exec(&format!("PRAGMA user_version = {VERSION}"))?;

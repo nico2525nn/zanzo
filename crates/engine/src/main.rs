@@ -42,6 +42,7 @@ fn main() {
         }
         return;
     }
+    zanzo_pc::paths::use_language(zanzo_core::config::Language::Auto);
     // どこで起きたかを残す。残さないと、直しようがない
     std::panic::set_hook(Box::new(|p| log(&format!("internal error: {p}"))));
     if let [flag, pid] = &args[..]

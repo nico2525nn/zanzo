@@ -24,7 +24,8 @@ pub fn known(path: &str) -> Option<String> {
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((p, name, at)) = &*last
         && p == path
-        && at.elapsed() < Duration::from_secs(60)
+        // ゲームでないと答えたものだけ、後で入ったかもしれないので調べ直す
+        && (name.is_some() || at.elapsed() < Duration::from_secs(60))
     {
         return name.clone();
     }

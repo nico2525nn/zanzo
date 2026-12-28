@@ -16,7 +16,7 @@ pub const AGAIN: &str = "--again";
 /// これより早く落ちたら、起こしてもまた落ちる見込みが高い。
 const SOON: Duration = Duration::from_secs(30);
 /// Rust の内部エラーで終わったときの値。
-const PANIC: u32 = 101;
+pub const PANIC: u32 = 101;
 
 /// 自分の見張りを起こす。できなくても、録画は続ける。
 pub fn begin() {

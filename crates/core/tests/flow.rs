@@ -512,6 +512,30 @@ fn a_missing_drive_decides_nothing() {
     assert_eq!(list[0].media().unwrap().video.samples.len(), 360);
 }
 
+/// 一覧の一部だけが壊れても、保存は続けられ、読める行は残る。
+#[test]
+fn a_damaged_list_keeps_what_it_can() {
+    let d = Dir::new("damaged");
+    let m = open(&sample(&d.0, 3));
+    record(&d.0.join("ring"), &m, 900 * SECOND);
+    let (all, f) = ring::snapshot(&d.0.join("ring"), 900 * SECOND).unwrap();
+    let list = d.0.join(DB);
+    for _ in 0..12 {
+        Clip::create(&shelf(&d.0), new_clip(&all, &f, 1.0, 2.0)).unwrap();
+    }
+    let good = fs::read(&list).unwrap();
+    let mut kept = 0;
+    // 1ページずつ壊してみる
+    for page in 1..good.len() / 4096 {
+        let mut b = good.clone();
+        b[page * 4096..(page + 1) * 4096].fill(0xa5);
+        fs::write(&list, b).unwrap();
+        Clip::create(&shelf(&d.0), new_clip(&all, &f, 1.0, 2.0)).unwrap_or_else(|e| panic!("{page}: {e:#}"));
+        kept = kept.max(clip::list(&shelf(&d.0)).map_or(0, |v| v.len()));
+    }
+    assert!(kept > 6, "{kept}");
+}
+
 /// 一覧が壊れていたら、空とは言わずに知らせる。それでも、新しいクリップは保存できる。
 #[test]
 fn a_broken_list_is_not_an_empty_one() {

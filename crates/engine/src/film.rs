@@ -82,6 +82,7 @@ pub fn film(s: &Shared, out: &Sender<Item>, window: isize, v: &Video, memory: &m
     let Some(first) = first_frame(s, &mut capture, window)? else { return Ok(()) };
     let source = capture.size();
     let target = *memory.size.get_or_insert_with(|| fit(source.0, source.1, v.height));
+    s.outgrown.store(outgrown(source, target, v), Relaxed);
     let press = Press::new(&gpu, target, v, out)?;
     s.encoder.lock().unwrap().clone_from(&press.encoder.name);
     s.size.store((u64::from(target.0) << 32) | u64::from(target.1), Relaxed);
@@ -92,6 +93,11 @@ pub fn film(s: &Shared, out: &Sender<Item>, window: isize, v: &Video, memory: &m
     let r = film.roll(first, window, &mut memory.still);
     film.press.finish(r.is_err());
     r
+}
+
+/// 小さな窓で始まって、後から広がった。録画の大きさは変えられないので、このままだと、ずっと粗いまま録ることになる。
+fn outgrown((w, h): (u32, u32), target: (u32, u32), v: &Video) -> bool {
+    fit(w, h, v.height).1 * 4 > target.1 * 5
 }
 
 fn first_frame(s: &Shared, capture: &mut Capture, window: HWND) -> Result<Option<Frame>> {
@@ -179,9 +185,7 @@ impl Film<'_> {
         }
         if frame.size != self.converter.source() {
             self.converter = Converter::new(&self.gpu, frame.size, self.target, self.v.fps)?;
-            // 小さな窓で始まって、後から広がった。このままだと、ずっと粗いまま録ることになる
-            let better = fit(frame.size.0, frame.size.1, self.v.height);
-            self.s.outgrown.store(better.1 * 4 > self.target.1 * 5, Relaxed);
+            self.s.outgrown.store(outgrown(frame.size, self.target, self.v), Relaxed);
         }
         self.press.expect();
         let Some(surface) = self.press.encoder.surface()? else {

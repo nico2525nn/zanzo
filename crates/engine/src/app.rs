@@ -62,6 +62,8 @@ struct App {
     broken: u32,
     outgrown: u32,
     idle: u32,
+    /// 最後に録っていた窓。
+    last: isize,
     quitting: bool,
 }
 
@@ -89,6 +91,7 @@ fn fresh(config: Config, bad_config: Option<String>) -> App {
         broken: 0,
         outgrown: 0,
         idle: 0,
+        last: 0,
         quitting: false,
     }
 }
@@ -136,7 +139,12 @@ pub fn run(again: bool) -> Result<()> {
         tray(hwnd, NIM_ADD, None);
         keys(hwnd);
         pipe::serve(claim, answer)?;
-        std::thread::Builder::new().name("look".into()).spawn(watch_games)?;
+        std::thread::Builder::new().name("look".into()).spawn(|| {
+            // ここだけが終わると、録画が始まらないまま動き続けてしまう。全体を終わらせて、見張りに起こし直してもらう
+            if std::panic::catch_unwind(watch_games).is_err() {
+                std::process::exit(crate::watch::PANIC as i32);
+            }
+        })?;
         let news = match app().bad_config.clone() {
             _ if again => Some(tr("Zanzo stopped unexpectedly and was started again. Earlier recordings are still there.", "Zanzo が落ちたので、起動し直しました。前の録画は残っています。").to_string()),
             bad => bad,
@@ -360,7 +368,8 @@ fn candidate(a: &mut App) -> Option<(HWND, String)> {
         return None;
     };
     a.front = (front.0 as isize, if a.front.0 == front.0 as isize { a.front.1 + 1 } else { 0 });
-    let sure = window::full(front) || a.config.game(&path).is_some();
+    // さっきまで録っていた窓なら、録り直し。間を空けない
+    let sure = window::full(front) || a.config.game(&path).is_some() || a.last == front.0 as isize;
     let wait = match (sure, now) {
         (true, None) => 0,
         (true, Some(_)) => 3,
@@ -383,9 +392,16 @@ fn watch_games() {
 }
 
 fn look() {
-    // 前面が何のゲームかは、ファイルを読んで調べる。`app()` を取る前に済ませ、答えを覚えさせておく
-    if let Some(p) = window::owner(unsafe { GetForegroundWindow() }) {
-        games::known(&p);
+    // 前面が何のゲームかは、ファイルを読んで調べる。`app()` を取ったままだと、その間キーに応えられない。先に調べて、答えを覚えさせておく
+    let (now, config) = {
+        let a = app();
+        (a.recorder.as_ref().map(|r| r.window), a.config.clone())
+    };
+    let front = unsafe { GetForegroundWindow() };
+    if now != Some(front.0 as isize)
+        && let Some(p) = window::owner(front)
+    {
+        games::find(&config, &p);
     }
     let mut a = app();
     if a.keys_free_until != 0 && clock::now() > a.keys_free_until {
@@ -401,6 +417,7 @@ fn look() {
 fn retire(a: &mut App) {
     (a.broken, a.outgrown, a.idle) = (0, 0, 0);
     let old = a.recorder.take();
+    a.last = old.as_ref().map_or(0, |r| r.window);
     job(a, move || drop(old));
 }
 
