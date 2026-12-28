@@ -21,12 +21,13 @@ In Zanzo: drag the light blue handles, press Enter to save, Esc to go back. `Spa
 - **Copies at a size you can paste**: Ctrl+C or the copy button works without saving. If the clip is over the limit (20 MB at first, Discord's free limit), the GPU makes it smaller, as HEVC, which some older devices cannot play.
 - **Only the game's sound**, not your calls or music. You can change this in Settings.
 - **Your voice, kept apart**: turn on the microphone in Settings, then choose for each clip whether your voice is in it, even after saving. A file without your voice has none of it.
-- **Light.** About 0.6% of a Ryzen 5 3600, 80 MB of memory and a few percent of the GPU's video encoder while recording. The screen is a separate program that quits when you don't need it.
+- **Light.** About 0.6% of a Ryzen 5 3600, 80 MB of memory and a few percent of the GPU's video encoder while recording. The screen is a separate 1.5 MB program that opens in about 0.05 seconds and quits when you don't need it.
+- **Looks after itself.** If the picture, the sound or Zanzo itself stops, it starts again and tells you. It never plays the "saved" sound for a clip that is missing something.
 - **Clips stay editable.** Cut a saved clip again, shorter or longer. Nothing is re-encoded.
 - **Your files.** Clips are ordinary MP4 files. Nothing is uploaded. Steam's files are only ever read.
 - **English and Japanese.**
 
-The installer is not signed, so Windows will warn you.
+The installer is 2.7 MB. It is not signed, so Windows will warn you.
 
 ## Build
 

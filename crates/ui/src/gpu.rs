@@ -372,7 +372,8 @@ impl Brush {
                     };
                     let r = snap(&i.at, scale);
                     let (w, h) = (r.right - r.left, r.bottom - r.top);
-                    let k = (w / picture.w as f32).max(h / picture.h as f32);
+                    // GPU で縮めた絵は、端の1列に黒が混ざる。その分だけ大きく描いて、外へ出す
+                    let k = (w / (picture.w - 2).max(1) as f32).max(h / (picture.h - 2).max(1) as f32);
                     let brush = c.CreateBitmapBrush(&b, None, None)?;
                     brush.SetInterpolationMode(D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                     let mut m = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: 0.0, M32: 0.0 };

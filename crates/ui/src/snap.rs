@@ -63,6 +63,10 @@ fn snap(out: &str, scene: &str, scale: f32, hover: Option<String>, scroll: Optio
         work::collect(&mut s);
         let clock = began.elapsed().as_secs_f64();
         crate::poll(&mut s, clock);
+        // 映像の出る先を決めないと、再生部品は最初の絵を出さない
+        if let Some(h) = s.reel.as_ref().filter(|r| r.player.is_ready()).and_then(|r| r.player.surface()) {
+            unsafe { windows::Win32::Foundation::CloseHandle(h) }.ok();
+        }
         if let Some(y) = scroll {
             s.library.jump(y);
             s.settings.jump(y);
