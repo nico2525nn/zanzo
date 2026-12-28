@@ -1,10 +1,11 @@
 #!/bin/sh
-# 実機の検査をまとめて。PC は1台なので順番に、空いている間だけ。  check.sh [audio encoder games mic long run switch setup ui]
+# 実機の検査をまとめて。PC は1台なので順番に、空いている間だけ。  check.sh [audio encoder write hang crash games mic long run switch setup ui]
 cd "$(dirname "$0")/../.."; export SKIP_BUILD=1
 W="sh tools/dev/when-idle.sh sh tools/dev/pc.sh"; L="sh tools/dev/log.sh"
 clips() { find target/pc/out/clips -name '*.mp4' -print0 | xargs -0 python3 tools/dev/check.py | tail -4; }
 for c in ${*:-games jitter mic audio encoder switch run long ui setup}; do echo "== $c"; case $c in
-audio|encoder) SCRIPT=fault $W -Fault $([ $c = audio ] && echo audio@8+12 || echo encoder@8+3); $L | grep -a '秒 \|保存\|終了\|audio:\|video:\|encoder:';;
+audio|encoder|write|hang|crash) case $c in audio) F=audio@8+12;; encoder) F=encoder@8+3;; write) F=write@8+0.5;; hang) F='hang@6+60 -Seconds 36';; crash) F='crash@32+1 -Seconds 44';; esac
+  SCRIPT=fault $W -Fault $F; $L | grep -a '秒 \|保存\|終了\|audio:\|video:\|encoder:\|録画が\|crash\|internal\|残った';;
 games) SCRIPT=games $W; $L | grep -a '録画=\|saved\|failed\|終了した\|recording\|audio:\|settings'
   find target/pc/out/clips -name '*.mp4' | while read -r f; do echo "$f"; ffmpeg -nostdin -hide_banner -i "$f" -af volumedetect -f null - 2>&1 | grep max_volume; done;;
 mic) SCRIPT=mic $W; $L | grep -a 'CPU:\|録画=\|保存\|終了\|mic\|audio:\|コピー'; clips; python3 tools/dev/check.py target/pc/out/shared.mp4;;
