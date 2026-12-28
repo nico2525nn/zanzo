@@ -3,8 +3,12 @@
 #[cfg(windows)]
 pub use win::*;
 
+/// 検査用の版か。でたらめに操作するので、画面の外のものには触らず、音も出さない。
+pub const TRIAL: bool = cfg!(feature = "snap");
+
 #[cfg(windows)]
 mod win {
+    use super::TRIAL;
     use crate::state::{Guest, State};
     use crate::view::PANEL;
     use crate::window as screen;
@@ -251,6 +255,9 @@ mod win {
 
     /// フォルダーを選ぶ、Windows 標準の窓を出す。
     pub fn pick_folder(now: &Path) -> Result<Option<PathBuf>> {
+        if TRIAL {
+            return Ok(None);
+        }
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok();
             let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
@@ -269,6 +276,7 @@ mod win {
     }
 
     pub fn trash(files: &[PathBuf]) -> Result<()> {
+        ensure!(!TRIAL, "trial");
         let mut from: Vec<u16> = files.iter().flat_map(|p| p.as_os_str().encode_wide().chain([0])).collect();
         from.push(0);
         let flags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
@@ -279,6 +287,7 @@ mod win {
     }
 
     pub fn reveal(path: &Path) -> Result<()> {
+        ensure!(!TRIAL, "trial");
         use std::os::windows::process::CommandExt;
         if path.is_dir() {
             std::process::Command::new("explorer").arg(path).spawn()?;

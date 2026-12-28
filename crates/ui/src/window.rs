@@ -2,7 +2,7 @@
 //!
 //! 窓の手続きは、起きたことを列に並べるだけ。状態を変えるのも描くのも、[`run`] の1か所で行う。
 
-use crate::gpu::{self, Fonts, Stage};
+use crate::gpu::{self, Brush, Fonts, Stage};
 use crate::keys::{Key, Press};
 use crate::scene::{Cursor, Does, Drag, Hit, Item, Motion, Phase, Rect, Ui, Wheel};
 use crate::state::{Page, State};
@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use std::time::Instant;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmFlush, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmFlush, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
@@ -52,6 +52,8 @@ enum Happened {
     Left,
     Down(f32, f32),
     Up(f32, f32),
+    /// 押している途中で、他の窓に移った。
+    Dropped,
     /// 位置と、横・縦に回した量。
     Turned(f32, f32, f32, f32, bool),
     Pressed(Press),
@@ -136,6 +138,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 tell(Happened::Up(x, y));
                 ReleaseCapture().ok();
             }
+            WM_CAPTURECHANGED => tell(Happened::Dropped),
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 let mut p = POINT { x: i32::from(l.0 as u16 as i16), y: i32::from((l.0 >> 16) as u16 as i16) };
                 let _ = ScreenToClient(hwnd, &mut p);
@@ -250,8 +253,7 @@ pub fn create() -> Result<HWND> {
         FIELD_BACK.set(CreateSolidBrush(bgr(view::FIELD)));
         let class = WNDCLASSW { lpfnWndProc: Some(procedure), hInstance: instance.into(), lpszClassName: CLASS, hbrBackground: FIELD_BACK.get(), ..Default::default() };
         RegisterClassW(&class);
-        // 中身は GPU で重ねるので、窓自身の面は持たせない
-        let how = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP;
+        let how = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
         let h = CreateWindowExW(how, CLASS, w!("Zanzo"), WS_POPUP, 0, 0, 100, 100, None, None, Some(instance.into()), None)?;
         // 角を、Windows 11 の他の窓と同じ丸みにする。古い Windows では何も起きない
         let round = DWMWCP_ROUND;
@@ -278,6 +280,8 @@ struct Screen {
     hwnd: HWND,
     fonts: Fonts,
     stage: Option<Stage>,
+    /// 窓の大きさ（ピクセル）。閉じている間は 0。
+    size: (i32, i32),
     motion: Motion,
     hits: Vec<Hit>,
     /// マウスの位置。
@@ -305,8 +309,18 @@ impl Screen {
     fn clock(&self) -> f64 {
         self.began.elapsed().as_secs_f64()
     }
+    /// 描く用意をする。だめなら、次にもう一度試す。
+    fn prepare(&mut self) {
+        match Stage::new(self.hwnd, self.size) {
+            Ok(s) => self.stage = Some(s),
+            Err(e) => {
+                self.failed += 1;
+                zanzo_pc::log("ui", &format!("GPU: {e:#}"));
+            }
+        }
+    }
     fn scale(&self) -> f32 {
-        self.stage.as_ref().map_or(1.0, |s| s.size().0 as f32 / view::PANEL.0)
+        self.size.0.max(1) as f32 / view::PANEL.0
     }
     fn hit(&self, x: f32, y: f32) -> Option<&Hit> {
         self.hits.iter().rev().find(|h| h.at.has(x, y))
@@ -361,6 +375,12 @@ impl Screen {
                 match &h.hit.does {
                     Does::Press(f) if h.hit.at.has(x, y) => f(s),
                     _ => Self::drag(s, &h, Phase::Up, x, y),
+                }
+            }
+            Happened::Dropped => {
+                // つかんだままにしない。ボタンは、押さなかったことにする
+                if let (Some(h), Some((x, y))) = (self.held.take(), self.mouse) {
+                    Self::drag(s, &h, Phase::Up, x, y);
                 }
             }
             Happened::Turned(x, y, dx, dy, ctrl) => {
@@ -432,6 +452,30 @@ impl Screen {
         self.focus = Some(h.key.clone());
     }
 
+    /// 中身を描いてから、窓を見せる。
+    fn reveal(&mut self, s: &mut State) {
+        if crate::pc::TRIAL {
+            return;
+        }
+        let hwnd = self.hwnd;
+        let cloak = |on: bool| {
+            let on = windows::core::BOOL::from(on);
+            unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, (&raw const on).cast(), size_of_val(&on) as u32) }.ok();
+        };
+        // 見えていない窓には描いておけない。出してから、描き終わるまで隠しておく
+        cloak(true);
+        let _ = unsafe { ShowWindow(self.hwnd, SW_SHOW) };
+        if gpu::is_warm() {
+            self.prepare();
+            self.draw(s);
+        } else {
+            let (items, ..) = self.build(s, self.clock());
+            let r = Brush::new().and_then(|b| b.paint(&self.fonts, &items, self.scale(), self.hwnd, self.size));
+            r.unwrap_or_else(|e| zanzo_pc::log("ui", &format!("first picture: {e:#}")));
+        }
+        cloak(false);
+    }
+
     /// 組み立てて、変わった所を描く。
     fn draw(&mut self, s: &mut State) {
         let clock = self.clock();
@@ -444,7 +488,7 @@ impl Screen {
         let scale = self.scale();
         let Some(stage) = &mut self.stage else { return };
         let video = s.reel.as_ref().and_then(|r| Some((&r.player, video?)));
-        let lost = video.as_ref().is_some_and(|v| v.0.is_lost());
+        let lost = video.as_ref().is_some_and(|v| v.0.is_lost()) || gpu::is_lost();
         match stage.show(&self.fonts, items, above, video, scale) {
             Ok(()) if !lost => self.failed = 0,
             r => {
@@ -452,7 +496,7 @@ impl Screen {
                 zanzo_pc::log("ui", &format!("drawing: {}", r.err().map_or("the GPU was reset".into(), |e| format!("{e:#}"))));
                 self.stage = None;
                 // 装置ごと作り直すので、再生も始めから
-                if lost || gpu::is_lost() {
+                if lost {
                     s.covers.clear();
                     match s.saved().cloned() {
                         Some(c) => {
@@ -505,6 +549,7 @@ pub fn run(hwnd: HWND, mut s: State) -> Result<()> {
         hwnd,
         fonts: Fonts::new()?,
         stage: None,
+        size: (0, 0),
         motion: Motion::default(),
         hits: Vec::new(),
         mouse: None,
@@ -516,7 +561,6 @@ pub fn run(hwnd: HWND, mut s: State) -> Result<()> {
         began: Instant::now(),
         failed: 0,
     };
-    let mut size = (0, 0);
     let mut m = MSG::default();
     loop {
         while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -541,40 +585,38 @@ pub fn run(hwnd: HWND, mut s: State) -> Result<()> {
         for o in std::mem::take(&mut *ORDERS.lock().unwrap_or_else(|e| e.into_inner())) {
             match o {
                 Order::Open(r) => {
-                    size = (r.right - r.left, r.bottom - r.top);
-                    unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), r.left, r.top, size.0, size.1, SWP_NOACTIVATE)? };
-                    screen.stage = Some(Stage::new(hwnd, size)?);
+                    let size = (r.right - r.left, r.bottom - r.top);
+                    unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), r.left, r.top, size.0, size.1, SWP_NOACTIVATE) }.ok();
+                    (screen.size, screen.failed, screen.stage) = (size, 0, None);
                     (screen.mouse, screen.hover, screen.held, screen.focus) = (None, None, None, None);
                     screen.motion.forget();
-                    // 中身ができてから見せる
-                    screen.draw(&mut s);
-                    if !cfg!(feature = "snap") {
-                        let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
-                    }
+                    screen.reveal(&mut s);
                 }
                 Order::Hide => {
                     s.naming = None;
                     screen.field = None;
                     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
                     // 閉じている間は、GPU のメモリを使わない
-                    screen.stage = None;
-                    size = (0, 0);
+                    (screen.stage, screen.size) = (None, (0, 0));
                     gpu::trim();
                 }
                 Order::Quit => return Ok(()),
             }
         }
+        let open = screen.size.0 > 0;
         for h in HAPPENED.take() {
-            screen.handle(&mut s, h);
+            // 閉じる直前の操作を、閉じた後に行わない
+            if open {
+                screen.handle(&mut s, h);
+            }
         }
-        let open = size.0 > 0;
         let clock = screen.clock();
         let mut wait = crate::poll(&mut s, clock);
         let mut moving = false;
         if open {
-            if screen.stage.is_none() && screen.failed < 5 {
-                screen.stage = Stage::new(hwnd, size).inspect_err(|e| zanzo_pc::log("ui", &format!("GPU: {e:#}"))).ok();
-                screen.failed += u32::from(screen.stage.is_none());
+            // 描けなくなったら、間を空けて作り直す
+            if screen.stage.is_none() && gpu::is_warm() && screen.failed < 20 {
+                screen.prepare();
                 wait = wait.min(0.3);
             }
             screen.mind_field(&mut s);

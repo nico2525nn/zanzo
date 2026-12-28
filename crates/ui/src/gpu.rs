@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -14,6 +15,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIDevice1, IDXGIDevice3};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::{Interface, PCWSTR, w};
@@ -58,10 +60,38 @@ pub fn shared() -> Result<Device> {
     }
 }
 
+static TRIED: AtomicBool = AtomicBool::new(false);
+
+/// 装置を、別のスレッドで用意し始める。数百ミリ秒かかる。
+pub fn warm() {
+    std::thread::spawn(|| {
+        shared().ok();
+        TRIED.store(true, Relaxed);
+        crate::window::wake();
+    });
+}
+/// 用意が終わったか。だめだったときも真。
+pub fn is_warm() -> bool {
+    TRIED.load(Relaxed)
+}
+
 /// 装置が使えなくなっているか。ドライバーの更新などで起きる。
 pub fn is_lost() -> bool {
+    #[cfg(feature = "snap")]
+    if LOSE.swap(false, Relaxed) {
+        return true;
+    }
     DEVICE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|d| unsafe { d.device.GetDeviceRemovedReason() }.is_err())
 }
+
+/// 検査用。装置が使えなくなったことにする。
+#[cfg(feature = "snap")]
+pub fn lose() {
+    *DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    LOSE.store(true, Relaxed);
+}
+#[cfg(feature = "snap")]
+static LOSE: AtomicBool = AtomicBool::new(false);
 
 /// 使っていない GPU のメモリを返す。
 pub fn trim() {
@@ -197,23 +227,62 @@ impl Measure for Fonts {
 
 // ───────── 描く ─────────
 
-/// 決めた範囲に描くもの。
+/// 描く先。
+pub struct Canvas {
+    pub context: ID2D1DeviceContext,
+    /// 描き直す範囲（ピクセル）。
+    pub part: RECT,
+    /// 描く先での、左上のずれ。
+    pub offset: (f32, f32),
+    /// 先に塗る色。
+    pub clear: Option<D2D1_COLOR_F>,
+}
+
+/// 一覧を描くもの。
 pub struct Brush {
     factory: ID2D1Factory1,
-    pub device: ID2D1Device,
     pictures: RefCell<HashMap<usize, ID2D1Bitmap>>,
     corners: RefCell<HashMap<[u32; 6], ID2D1PathGeometry>>,
     round: ID2D1StrokeStyle,
 }
 
 impl Brush {
-    pub fn new(gpu: &Device) -> Result<Self> {
+    pub fn new() -> Result<Self> {
         unsafe {
             let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)?;
-            let device = factory.CreateDevice(&gpu.device.cast::<IDXGIDevice>()?)?;
             let how = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, ..Default::default() };
             let round = ID2D1Factory::CreateStrokeStyle(&factory, &how, None)?;
-            Ok(Self { factory, device, pictures: RefCell::default(), corners: RefCell::default(), round })
+            Ok(Self { factory, pictures: RefCell::default(), corners: RefCell::default(), round })
+        }
+    }
+
+    pub fn on(&self, gpu: &Device) -> Result<ID2D1Device> {
+        Ok(unsafe { self.factory.CreateDevice(&gpu.device.cast::<IDXGIDevice>()?)? })
+    }
+
+    /// GPU の用意を待たずに、CPU で窓へ直接描く。最初の1枚に使う。
+    pub fn paint(&self, fonts: &Fonts, items: &[Item], scale: f32, hwnd: HWND, (w, h): (i32, i32)) -> Result<()> {
+        unsafe {
+            let how = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let target = self.factory.CreateDCRenderTarget(&how)?;
+            let part = RECT { left: 0, top: 0, right: w, bottom: h };
+            let dc = GetDC(Some(hwnd));
+            let r = (|| {
+                target.BindDC(dc, &part)?;
+                let to = Canvas { context: target.cast()?, part, offset: (0.0, 0.0), clear: None };
+                target.BeginDraw();
+                let r = self.draw(fonts, items, scale, &to);
+                target.EndDraw(None, None)?;
+                r
+            })();
+            ReleaseDC(Some(hwnd), dc);
+            r
         }
     }
 
@@ -223,14 +292,15 @@ impl Brush {
         self.pictures.borrow_mut().retain(|id, _| used.contains(id));
     }
 
-    /// `items` のうち、`part`（ピクセル）にかかるものを描く。`offset` は、描く先での左上のずれ。
-    pub fn draw(&self, c: &ID2D1DeviceContext, fonts: &Fonts, items: &[Item], scale: f32, part: RECT, offset: (f32, f32), clear: Option<D2D1_COLOR_F>) -> Result<()> {
+    /// `items` のうち、`to` の範囲にかかるものを描く。
+    pub fn draw(&self, fonts: &Fonts, items: &[Item], scale: f32, to: &Canvas) -> Result<()> {
+        let Canvas { context: c, part, offset, clear } = to;
         unsafe {
             c.SetTransform(&Matrix3x2::translation(offset.0, offset.1));
             c.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let whole = D2D_RECT_F { left: part.left as f32, top: part.top as f32, right: part.right as f32, bottom: part.bottom as f32 };
             c.PushAxisAlignedClip(&whole, D2D1_ANTIALIAS_MODE_ALIASED);
-            if let Some(k) = &clear {
+            if let Some(k) = clear {
                 c.Clear(Some(k));
             }
             let seen = rect(whole.left / scale, whole.top / scale, (whole.right - whole.left) / scale, (whole.bottom - whole.top) / scale);
@@ -454,7 +524,8 @@ impl Sheet {
             let mut at = POINT::default();
             let c: ID2D1DeviceContext = self.surface.BeginDraw(Some(&part), &mut at)?;
             c.SetDpi(96.0, 96.0);
-            let r = brush.draw(&c, fonts, &items, scale, part, ((at.x - part.left) as f32, (at.y - part.top) as f32), self.clear);
+            let to = Canvas { context: c, part, offset: ((at.x - part.left) as f32, (at.y - part.top) as f32), clear: self.clear };
+            let r = brush.draw(fonts, &items, scale, &to);
             self.surface.EndDraw()?;
             r?;
         }
@@ -479,20 +550,16 @@ pub struct Stage {
 impl Stage {
     pub fn new(hwnd: HWND, size: (i32, i32)) -> Result<Self> {
         unsafe {
-            let brush = Brush::new(&shared()?)?;
-            let device: IDCompositionDesktopDevice = DCompositionCreateDevice2(&brush.device)?;
+            let brush = Brush::new()?;
+            let device: IDCompositionDesktopDevice = DCompositionCreateDevice2(&brush.on(&shared()?)?)?;
             let target = device.CreateTargetForHwnd(hwnd, true)?;
             let root = device.CreateVisual()?;
             target.SetRoot(&root)?;
             let base = Sheet::new(&device, size, true)?;
-            root.AddVisual(&base.visual, false, None)?;
+            root.AddVisual(&base.visual, true, None)?;
             Ok(Self { device, _target: target, root, brush, base, above: None, video: None, placed: (0, 0) })
         }
     }
-    pub fn size(&self) -> (i32, i32) {
-        self.base.size
-    }
-
     /// 映像を出す。変わったものがあれば真。
     fn put_video(&mut self, player: Option<(&Player, Rect)>, scale: f32) -> Result<bool> {
         unsafe {
@@ -547,7 +614,9 @@ impl Stage {
         } else {
             if self.above.is_none() {
                 let a = Sheet::new(&self.device, self.base.size, false)?;
-                unsafe { self.root.AddVisual(&a.visual, true, None)? };
+                // 相手を書かないと、一番奥に入る
+                let below = self.video.as_ref().map_or(&self.base.visual, |v| &v.0);
+                unsafe { self.root.AddVisual(&a.visual, true, below)? };
                 self.above = Some(a);
             }
             if let Some(a) = &mut self.above {

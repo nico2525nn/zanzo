@@ -107,7 +107,7 @@ pub fn status() {
             Ok(Event::Status(x)) => x,
             Ok(_) => return,
             // 説明用の画像を作るとき
-            Err(_) if cfg!(feature = "snap") => return,
+            Err(_) if pc::TRIAL => return,
             Err(e) => {
                 zanzo_pc::log("ui", &format!("{e:#}"));
                 zanzo_core::protocol::Status { trouble: Some(tr("Zanzo isn't recording. Start it again.", "録画が止まっています。Zanzo を起動し直してください。").into()), ..Default::default() }
@@ -229,7 +229,9 @@ fn copy_made(s: &mut State, make: impl FnOnce() -> anyhow::Result<std::path::Pat
     s.say(tr("Copying…", "コピーしています…"), Tone::Good);
     let work = move || {
         let r = make().and_then(|p| {
-            share::copy(&p)?;
+            if !pc::TRIAL {
+                share::copy(&p)?;
+            }
             Ok(std::fs::metadata(p)?.len())
         });
         // ゲームに戻った後で終わることもあるので、結果は音でも知らせる
@@ -370,7 +372,7 @@ pub fn covers(s: &mut State) {
 }
 
 pub fn import(s: &mut State) {
-    if !s.usable() || s.import.running {
+    if !s.usable() || s.import.running || pc::TRIAL {
         return;
     }
     s.import.running = true;

@@ -54,7 +54,7 @@ if($Long){
   & "$d\zanzo-cli.exe" open | Out-Null; Wait-Front 'zanzo-ui' 6000; Start-Sleep 3; Shot 'edit'; Load '開いた直後'; Threads
   foreach($k in '+{LEFT}','+{LEFT}','{LEFT}','{HOME}',','){ Key $k; Start-Sleep -Milliseconds 700 }; Shot 'seek'; Threads; Busy '止めて眺める' 3; Threads; Key ' '; Start-Sleep 1; Busy '再生中' 3; Load '再生中'; Shot 'play'
   Key '{END}'; Start-Sleep -Milliseconds 700; Key '{LEFT}'; Key '{LEFT}'; Start-Sleep -Milliseconds 700; Key ' '; Start-Sleep 5; Shot 'ended'; Key '{HOME}'; Start-Sleep -Milliseconds 700
-  Key '{ENTER}'; Start-Sleep 3; Shot 'saved'; Load '保存後'; Copy-Test { Key '^c'; Start-Sleep 1; Shot 'copying' } "$o\shared.mp4"; Shot 'copied'; Load 'コピー後'; Key '{ESC}'; Start-Sleep 1; Load '閉じた後'; Busy '閉じている' 2
+  Key '{ENTER}'; Start-Sleep 3; Shot 'saved'; Load '保存後'; Copy-Test { Key '^c'; Start-Sleep 1; Shot 'copying' } "$o\shared.mp4"; Shot 'copied'; Load 'コピー後'; Start-Sleep 3; Key ' '; Start-Sleep 1; Key 'v'; Start-Sleep 1; Shot 'voice'; Key ' '; Key '{ESC}'; Start-Sleep 1; Load '閉じた後'; Busy '閉じている' 2
   & "$d\zanzo-cli.exe" open | Out-Null; Wait-Front 'zanzo-ui' 3000; Start-Sleep 1; Key '2'; Start-Sleep 2; Shot 'library'; Key '3'; Start-Sleep 1; Shot 'settings'; Key '1'; Start-Sleep -Milliseconds 1500; Shot 'back'; Key '{ESC}'; Start-Sleep 1
   & "$d\zanzo-cli.exe" clips; & "$d\zanzo-cli.exe" quit | Out-Null; Start-Sleep 3; Get-Process zanzo* -EA 0 | ?{ $_.Path -like "$d\*" } | %{ "残った: $($_.Name)"; $_.Kill() }
   Get-Content "$d\home\*.log" -Encoding UTF8 -EA 0; Remove-Item "$d\home\buffer" -Recurse -Force
@@ -68,6 +68,15 @@ Key ' '; Start-Sleep 2; Shot 'play'; Load '再生中'
 Key '{LEFT}'; Start-Sleep -Milliseconds 300; Key 'i'; Key '{ENTER}'; Key '{ESC}'; Wait-Front 'zanzo-testcard' 2000; Start-Sleep 1
 & "$d\zanzo-cli.exe" clips; & "$d\zanzo-cli.exe" open | Out-Null; & "$d\zanzo-cli.exe" reload; Wait-Front 'zanzo-ui' 2000; Start-Sleep 1; Shot 'again'
 Key '2'; Start-Sleep 2; Shot 'library'; Load '一覧'
+# 読み上げソフトと同じ入口から、クリップを開いて名前を変える
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+$root=[Windows.Automation.AutomationElement]::RootElement.FindFirst('Children',(New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ClassNameProperty,'ZanzoScreen')))
+function Items { $root.FindAll('Children',[Windows.Automation.Condition]::TrueCondition) }
+Items | Out-Null; Start-Sleep -Milliseconds 300
+function Press-Item($like){ $i=Items | ?{ $_.Current.AutomationId -like $like } | select -First 1; if($i){ $i.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep -Milliseconds 700 } else { "ない: $like" } }
+"見える部品: $((Items | %{ $_.Current.Name }) -join ' / ')"
+Press-Item 'clip *'; Shot 'clip'; Press-Item 'rename'; Key 'やめる名前'; Shot 'naming'; Key '{ESC}'; Start-Sleep -Milliseconds 300; Press-Item 'rename'; Key 'テスト abc'; Key '{ENTER}'; Start-Sleep 1; Shot 'renamed'; & "$d\zanzo-cli.exe" clips
+Key '{TAB}'; Key '{TAB}'; Start-Sleep -Milliseconds 300; Shot 'focus'; Key '{ESC}'
 Key '3'; Start-Sleep -Milliseconds 600; Shot 'settings'
 Key '{ESC}'; Wait-Front 'zanzo-testcard' 2000; Start-Sleep 1; Load '閉じた後'
 [Windows.Forms.SendKeys]::SendWait('^%{F9}'); Wait-Front 'zanzo-ui' 3000; Start-Sleep 1; Shot 'again'; Load '2回目'

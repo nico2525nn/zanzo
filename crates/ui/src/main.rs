@@ -139,7 +139,8 @@ fn main() {
         return;
     }
     // 装置を作るのが一番かかる。窓や設定の用意と、同時に進める
-    std::thread::spawn(|| drop(gpu::shared()));
+    gpu::warm();
+    std::thread::spawn(player::warm);
     let game = std::env::args().find_map(|a| a.strip_prefix("--game=")?.parse().ok());
     let mut s = State::new(Default::default());
     s.configure(zanzo_pc::paths::config());

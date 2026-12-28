@@ -67,8 +67,6 @@ pub struct Reel {
     pub grab: Option<Grab>,
     /// 再生を選択範囲の終わりで止める。
     pub bounded: bool,
-    /// 再生中に、最後に見た位置。
-    last: Option<Ticks>,
     /// 利用者が範囲を変えた。
     pub touched: Option<i64>,
     /// 自分の声を入れるか。録っていないときは意味がない。
@@ -103,7 +101,7 @@ impl Reel {
         };
         let voice = voice && media.voiced.is_some();
         let player = play(&media, voice)?;
-        let mut r = Self { origin, sessions: Sessions::default(), media: Arc::new(media), format, marks, player, tiles: HashMap::new(), moved: f64::NAN, from, to, view: (0, 0), scrub: None, grab: None, bounded: false, last: None, touched: None, voice, saved: None };
+        let mut r = Self { origin, sessions: Sessions::default(), media: Arc::new(media), format, marks, player, tiles: HashMap::new(), moved: f64::NAN, from, to, view: (0, 0), scrub: None, grab: None, bounded: false, touched: None, voice, saved: None };
         r.fit();
         r.seek(r.from, true);
         Ok(r)
@@ -166,7 +164,6 @@ impl Reel {
         self.scrub.unwrap_or_else(|| self.media.start + zanzo_core::secs(self.player.time()))
     }
     pub fn seek(&mut self, t: Ticks, exact: bool) {
-        self.last = None;
         let (s, e) = self.span();
         let t = t.clamp(s, (e - SECOND / 60).max(s));
         let at = to_secs(t - s);
@@ -219,10 +216,7 @@ impl Reel {
     /// 再生が終わりに来ていたら、そこで止める。終わるまでの時間を返す。
     pub fn stop_at_end(&mut self) -> Duration {
         let (now, end) = (self.now(), if self.bounded { self.to } else { self.media.end });
-        // 再生部品の時計は、動画の長さを過ぎると0に戻って進み続ける。戻ったのも、終わりとみなす
-        let wrapped = self.last.is_some_and(|l| l > end - SECOND && l - now > SECOND / 2);
-        self.last = Some(now);
-        if self.grab.is_none() && !self.player.is_seeking() && (now >= end || wrapped) {
+        if self.grab.is_none() && !self.player.is_seeking() && now >= end {
             self.player.pause();
             self.seek(end, true);
         }
@@ -254,7 +248,7 @@ impl Reel {
     /// 足りない絵の時刻。動かしている間は、落ち着くまで待つ。待つなら残り秒数を返す。
     pub fn missing_tiles(&mut self, clock: f64) -> Result<Vec<Ticks>, f64> {
         // 先に見せるべき映像を待たせない
-        if self.tiles.is_empty() && !self.player.is_shown() {
+        if self.tiles.is_empty() && !self.player.is_shown() && self.player.failed().is_none() {
             return Ok(Vec::new());
         }
         let missing: Vec<Ticks> = self.tile_times().filter(|t| !self.tiles.contains_key(t)).collect();

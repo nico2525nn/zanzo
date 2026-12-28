@@ -65,9 +65,14 @@ pub fn view(s: &mut State, ui: &mut Ui) {
 fn ring(ui: &mut Ui, at: Rect) {
     let from = ui.items.len();
     let r = at.inset(-2.0, -2.0);
-    for (a, b) in [([r.x, r.y], [r.right(), r.y]), ([r.right(), r.y], [r.right(), r.bottom()]), ([r.right(), r.bottom()], [r.x, r.bottom()]), ([r.x, r.bottom()], [r.x, r.y])] {
-        ui.line([0.0, 0.0], &[a, b], 2.0, LABEL);
-    }
+    // 角の丸みの中心と、そこから回り始める向き
+    const R: f32 = 11.0;
+    let turns = [(r.x + R, r.y + R, 2.0), (r.right() - R, r.y + R, 3.0), (r.right() - R, r.bottom() - R, 0.0), (r.x + R, r.bottom() - R, 1.0), (r.x + R, r.y + R, 2.0)];
+    let around: Vec<[f32; 2]> = turns.into_iter().flat_map(|(x, y, from)| (0..=8).map(move |i| {
+        let (sin, cos) = ((from + i as f32 / 8.0) * std::f32::consts::FRAC_PI_2).sin_cos();
+        [x + cos * R, y + sin * R]
+    })).collect();
+    ui.line([0.0, 0.0], &around, 2.0, LABEL);
     ui.raise(from);
 }
 

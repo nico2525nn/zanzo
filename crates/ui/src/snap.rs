@@ -2,7 +2,7 @@
 //!
 //! `zanzo-ui.exe --snap 画像.bmp --scene library [--scale 1.5] [--hover キー] [--scroll 300]`
 
-use crate::gpu::{self, Brush, Fonts};
+use crate::gpu::{self, Brush, Canvas, Fonts};
 use crate::scene::{Motion, Shape, Ui};
 use crate::state::{Page, State};
 use crate::{stills, view, window, work};
@@ -77,8 +77,8 @@ fn snap(out: &str, scene: &str, scale: f32, hover: Option<String>, scroll: Optio
     }
     let (w, h) = ((view::PANEL.0 * scale) as u32, (view::PANEL.1 * scale) as u32);
     let data = unsafe {
-        let brush = Brush::new(&gpu::shared()?)?;
-        let c = brush.device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+        let brush = Brush::new()?;
+        let c = brush.on(&gpu::shared()?)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
         let format = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
         let make = |o| {
             let how = D2D1_BITMAP_PROPERTIES1 { pixelFormat: format, dpiX: 96.0, dpiY: 96.0, bitmapOptions: o, ..Default::default() };
@@ -88,9 +88,10 @@ fn snap(out: &str, scene: &str, scale: f32, hover: Option<String>, scroll: Optio
         c.SetTarget(&target);
         c.BeginDraw();
         let all = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
-        brush.draw(&c, &fonts, &items, scale, all, (0.0, 0.0), Some(D2D1_COLOR_F { a: 1.0, ..Default::default() }))?;
+        let to = |clear| Canvas { context: c.clone(), part: all, offset: (0.0, 0.0), clear };
+        brush.draw(&fonts, &items, scale, &to(Some(D2D1_COLOR_F { a: 1.0, ..Default::default() })))?;
         // 手前の分は、消さずに重ねる
-        brush.draw(&c, &fonts, &above, scale, all, (0.0, 0.0), None)?;
+        brush.draw(&fonts, &above, scale, &to(None))?;
         c.EndDraw(None, None)?;
         let read = make(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW)?;
         read.CopyFromBitmap(None, &target, None)?;
@@ -126,13 +127,22 @@ fn seed(c: &zanzo_core::config::Config) -> Result<()> {
     Ok(())
 }
 
+/// 使っているメモリ（MB）。
+fn memory() -> usize {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    let mut m = PROCESS_MEMORY_COUNTERS::default();
+    unsafe { GetProcessMemoryInfo(windows::Win32::System::Threading::GetCurrentProcess(), &mut m, size_of_val(&m) as u32) }.ok();
+    m.PagefileUsage >> 20
+}
+
 /// 窓を見せず、音も出さずに、本物の再生と操作を一通り行い、かかった時間を書き出す。
 fn drill(out: &str, scale: f32) -> Result<()> {
     use std::sync::mpsc::channel;
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL};
     let start = Instant::now();
-    std::thread::spawn(|| drop(gpu::shared()));
+    gpu::warm();
+    std::thread::spawn(crate::player::warm);
     let mut s = State::new(Default::default());
     s.configure(zanzo_pc::paths::config());
     let hwnd = window::create()?;
@@ -159,10 +169,13 @@ fn drill(out: &str, scale: f32) -> Result<()> {
         let send = |m, w: usize, l: isize| drop(unsafe { PostMessageW(Some(hwnd), m, WPARAM(w), LPARAM(l)) });
         let key = |k: usize| send(WM_KEYDOWN, k, 0);
         let mouse = |m, x: f32, y: f32| send(m, 0, (((y * scale) as isize) << 16) | (x * scale) as isize);
+        let open = || window::order(window::Order::Open(RECT { left: 0, top: 0, right: (view::PANEL.0 * scale) as i32, bottom: (view::PANEL.1 * scale) as i32 }));
         let rest = |ms| std::thread::sleep(Duration::from_millis(ms));
-        window::order(window::Order::Open(RECT { left: 0, top: 0, right: (view::PANEL.0 * scale) as i32, bottom: (view::PANEL.1 * scale) as i32 }));
+        open();
         work::post(work::live);
-        log += &format!("first frame {:.0} ms\n", until(shown));
+        log += &format!("loaded {:.0}", until(|s| s.reel.is_some()));
+        log += &format!(", ready {:.0}", until(|s| s.reel.as_ref().is_some_and(|r| r.player.is_ready())));
+        log += &format!(", first frame {:.0} ms\n", until(shown));
         log += &format!("since start {:?}, failed {:?}\n", start.elapsed(), ask(|s| s.reel.as_ref().map(|r| r.player.failed())));
         ask(|s| s.reel.iter().for_each(|r| r.player.set_muted(true)));
         // 頭出し
@@ -237,10 +250,63 @@ fn drill(out: &str, scale: f32) -> Result<()> {
             window::order(window::Order::Hide);
             work::post(|s| s.release());
             rest(150);
-            window::order(window::Order::Open(RECT { left: 0, top: 0, right: (view::PANEL.0 * scale) as i32, bottom: (view::PANEL.1 * scale) as i32 }));
+            open();
             work::post(work::live);
             log += &format!("reopened {:.0} ms\n", until(shown));
         }
+        // 開き直しを繰り返しても、メモリが増え続けない
+        log += &format!("memory {} MB", memory());
+        for n in 1..=60 {
+            ask(work::live);
+            until(shown);
+            if n % 20 == 0 {
+                rest(500);
+                log += &format!(", {n} loads {}", memory());
+            }
+        }
+        log += "\n";
+        // GPU がリセットされても、映像ごと元に戻る
+        gpu::lose();
+        window::wake();
+        rest(300);
+        log += &format!("recovered {:.0} ms\n", until(shown));
+        // でたらめに操作する。落ちず、固まらないこと
+        let mut seed = 20_261_228_u64;
+        let mut dice = move |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let (mut worst, keys) = (0.0_f64, [0x20, 0x25, 0x27, 0x24, 0x23, 0x31, 0x32, 0x33, 0x49, 0x4f, 0x50, 0x52, 0x46, 0x56, 0x0d, 0x09, 0xbc, 0xbe, 0x22, 0x21, 0x26, 0x28, 0x1b]);
+        for n in 0..6000 {
+            // 上下の端は、押せるものが集まっている
+            let y = match dice(3) { 0 => dice(52), 1 => 600 + dice(96), _ => dice(696) } as f32;
+            let x = dice(960) as f32;
+            match dice(12) {
+                0..=2 => key(keys[dice(keys.len() as u64) as usize]),
+                3..=5 => { mouse(WM_LBUTTONDOWN, x, y); mouse(WM_LBUTTONUP, x, y); }
+                6 => mouse(WM_LBUTTONDOWN, x, y),
+                7 => mouse(WM_LBUTTONUP, x, y),
+                8 => send(WM_MOUSEWHEEL, ((if dice(2) == 0 { 120i32 } else { -120 }) as u32 as usize) << 16, 0),
+                _ => mouse(WM_MOUSEMOVE, x, y),
+            }
+            if n % 5 == 0 {
+                rest(8);
+            }
+            if n % 100 == 99 {
+                let t = Instant::now();
+                ask(|_| ());
+                worst = worst.max(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            match n % 1500 {
+                700 => { window::order(window::Order::Hide); work::post(|s| s.release()); }
+                720 => { open(); work::post(work::live); }
+                1200 => gpu::lose(),
+                _ => {}
+            }
+        }
+        log += &format!("random input: worst answer {worst:.0} ms, page {:?}, player {:?}\n", ask(|s| s.page), ask(|s| s.reel.as_ref().map(|r| r.player.failed())));
+        ask(work::live);
+        log += &format!("still works {:.0} ms\n", until(shown));
         log += &format!("last note {:?}\n", ask(|s| s.note.as_ref().map(|n| n.text.clone())));
         std::fs::write(&path, &log).ok();
         // 外から、メモリと CPU を測る間

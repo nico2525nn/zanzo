@@ -9,12 +9,13 @@ public static uint Idle(){ return ((uint)System.Environment.TickCount-Last())/10
 public static uint Front(){ uint p; GetWindowThreadProcessId(GetForegroundWindow(), out p); return p; }
 '@
 $stamp="$env:USERPROFILE\zanzo-dev\last.txt"
-# 利用者が「今やっていい」と言ったら、go というファイルを置く。ゲームが前面のときは、それでも出さない
+# 利用者が「今やっていい」と言ったら、go というファイルを置く。1時間で効かなくなる
+$go=(Get-Item "$PSScriptRoot\go" -EA 0).LastWriteTime -gt (Get-Date).AddHours(-1)
 # 前の検査で自分が送ったキーは、利用者の操作に数えない
 $own=(Get-Content $stamp -EA 0) -eq [string][Z.I]::Last()
 $front=(Get-Process -Id ([Z.I]::Front()) -EA 0).ProcessName
 $night=(Get-Date).Hour -ge 22 -or (Get-Date).Hour -lt 9 # 窓も音も出るので、夜は動かさない
-if($night -or $front -like 'r5apex*' -or ([Z.I]::Idle() -lt 120 -and !$own -and !(Test-Path "$PSScriptRoot\go"))){ "使っているので中止（前面 $front、最後の操作から $([Z.I]::Idle()) 秒）"; $busy=$true } else { $busy=$false }
+if(!$go -and ($night -or $front -like 'r5apex*' -or ([Z.I]::Idle() -lt 120 -and !$own))){ "使っているので中止（前面 $front、最後の操作から $([Z.I]::Idle()) 秒）"; $busy=$true } else { $busy=$false }
 function Mark-Own { [Z.I]::Last() | Set-Content $stamp }
 
 # コピーの検査。利用者のクリップボードに文字以外が入っていたら、壊さないよう試さない。終わったら元に戻す

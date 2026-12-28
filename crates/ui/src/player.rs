@@ -3,7 +3,7 @@
 //! 部品からの知らせは別のスレッドで届く。印だけを付け、頼みごとは画面のスレッドの [`Player::tick`] で行う。
 
 #[cfg(all(windows, not(feature = "fake")))]
-pub use win::Player;
+pub use win::{Player, warm};
 
 #[cfg(all(windows, not(feature = "fake")))]
 mod win {
@@ -148,6 +148,14 @@ mod win {
     // Media Engine は、どのスレッドから呼んでもよい。`Cell` は、渡した先のスレッドだけが使う
     unsafe impl Send for Player {}
 
+    fn factory() -> Result<IMFMediaEngineClassFactory> {
+        Ok(unsafe { CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)? })
+    }
+    /// 再生部品を読み込んでおく。最初の1本が早く出る。
+    pub fn warm() {
+        factory().ok();
+    }
+
     impl Player {
         pub fn new(file: Arc<Virtual>) -> Result<Self> {
             let gpu = gpu::shared()?;
@@ -160,22 +168,23 @@ mod win {
                 at.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &ear)?;
                 at.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &gpu.manager)?;
                 at.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_NV12.0 as u32)?;
-                let factory: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
-                let engine: IMFMediaEngineEx = factory.CreateInstance(0, &at)?.cast()?;
+                let engine: IMFMediaEngineEx = factory()?.CreateInstance(0, &at)?.cast()?;
                 engine.SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC)?;
                 let stream: IStream = Bytes { file, at: Mutex::new(0) }.into();
                 let stream = MFCreateMFByteStreamOnStream(&stream)?;
                 stream.cast::<IMFAttributes>()?.SetString(&MF_BYTESTREAM_CONTENT_TYPE, windows::core::w!("video/mp4"))?;
                 engine.SetSourceFromByteStream(&stream, &BSTR::from("zanzo.mp4"))?;
                 static MADE: AtomicU32 = AtomicU32::new(0);
+                engine.SetMuted(pc::TRIAL)?;
                 Ok(Self { id: MADE.fetch_add(1, Relaxed), engine, news, want: Cell::new(None), aim: Cell::new(0.0), playing: Cell::new(false), size: Cell::new((0, 0)) })
             }
         }
         /// 届いた知らせに応じて、待たせていたことを行う。
         pub fn tick(&self) {
             let n = &self.news;
-            if n.ended.load(Relaxed) {
-                self.playing.set(false);
+            // 止めておかないと、次に位置を変えたときに、ひとりでに再生が続く
+            if n.ended.load(Relaxed) && self.playing.get() {
+                self.pause();
             }
             if !n.ready.load(Relaxed) || n.seeking.load(Relaxed) {
                 return;
@@ -227,7 +236,7 @@ mod win {
             unsafe { self.engine.GetMuted() }.as_bool()
         }
         pub fn set_muted(&self, on: bool) {
-            unsafe { self.engine.SetMuted(on) }.ok();
+            unsafe { self.engine.SetMuted(on || pc::TRIAL) }.ok();
         }
         pub fn is_ready(&self) -> bool {
             self.news.ready.load(Relaxed)
@@ -274,6 +283,9 @@ mod win {
         }
     }
 }
+
+#[cfg(all(windows, feature = "fake"))]
+pub fn warm() {}
 
 /// Windows の外では、位置だけを覚える。状態の自動試験に使う。
 #[cfg(any(not(windows), feature = "fake"))]
