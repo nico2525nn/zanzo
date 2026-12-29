@@ -1,19 +1,19 @@
 //! 見た目。状態を読んで並べ、触れたときに `state` と `work` のどれを呼ぶかを決める。
 //!
 //! 決めごと: iOS の標準の部品と同じ寸法・同じ灰色で作り、独自の飾りを足さない。
-//! - 左右の余白は 16。行の高さは 46。一覧の角は 10、切り替えの角は 9。
+//! - 左右の余白は 20。行の高さは 46、押すものは 44。角は、大きいものが 12、切り替えが 9。
 //! - 上下に並ぶものは、必ず同じ線にそろえる。
 //! - 色は水色1つ。残す範囲と、押すと何かが起きるものだけに使う。
 //! - うまくいっている間は、状態を出さない。キーの案内は、重ねたときだけ出す。
 
 use crate::scene::{Align, Color, Cursor, Drag, Hit, Phase, Rect, Style, Ui, Wheel, rect};
-use crate::state::{Front, Grab, Origin, Page, Reel, Standing, State, clock_text, size_text};
+use crate::state::{Front, Grab, Job, Menu, Origin, Page, Reel, Standing, State, clock_text, size_text};
 use crate::{pc, work};
 use zanzo_core::clip::Clip;
 use zanzo_core::config::{Action, Codec, Config, Language};
 use zanzo_core::lang::tr;
 use zanzo_core::protocol::Health;
-use zanzo_core::{Ticks, tf};
+use zanzo_core::{SECOND, Ticks, tf};
 
 pub const BODY: Style = Style::new(15.0, 400);
 const STRONG: Style = Style::new(15.0, 600);
@@ -38,10 +38,10 @@ const DIM: Color = Color(0xebebf5, 0.3);
 const TINT: Color = Color(0x64d2ff, 1.0);
 const BLACK: Color = Color(0, 1.0);
 
-const EDGE: f32 = 16.0;
-const TOP: f32 = 52.0;
+const EDGE: f32 = 20.0;
+const TOP: f32 = 56.0;
 const VIDEO: f32 = 540.0;
-const BOTTOM: f32 = 104.0;
+const BOTTOM: f32 = 170.0;
 /// パネルの大きさ。画面の高さを 1000 としたときの値。横幅は 16:9 の映像に合わせる。
 pub const PANEL: (f32, f32) = (960.0, TOP + VIDEO + BOTTOM);
 /// 上の行より下。
@@ -56,6 +56,8 @@ pub fn view(s: &mut State, ui: &mut Ui) {
     }
     top(s, ui);
     banner(s, ui);
+    menu(s, ui);
+    facts(s, ui);
     if let Some(f) = ui.focus.and_then(|k| ui.hits.iter().find(|h| h.key == k)).map(|h| h.at) {
         ring(ui, f);
     }
@@ -93,7 +95,7 @@ fn link_at(ui: &mut Ui, key: &str, at: Rect, words: &str, f: impl Fn(&mut State)
 /// 塗ったボタン。画面に1つだけ。
 fn filled<'u>(ui: &'u mut Ui, key: &str, at: Rect, words: &str, f: impl Fn(&mut State) + 'static) -> &'u mut Hit {
     let by = ui.glide(&format!("press {key}"), if ui.is_pressed(key) { 0.015 } else { 0.0 });
-    ui.smooth(at.inset(at.w * by, at.h * by), 10.0, TINT);
+    ui.smooth(at.inset(at.w * by, at.h * by), 12.0, TINT);
     ui.text(at, words, STRONG, Align::Center, BLACK);
     ui.press(key, at, words, f)
 }
@@ -101,7 +103,7 @@ fn filled<'u>(ui: &'u mut Ui, key: &str, at: Rect, words: &str, f: impl Fn(&mut 
 /// 絵だけの四角いボタン。絵は、呼んだ側が描く。
 fn square<'u>(ui: &'u mut Ui, key: &str, at: Rect, name: &str, f: impl Fn(&mut State) + 'static) -> &'u mut Hit {
     let ink = if ui.is_pressed(key) { PRESSED } else { CELL };
-    ui.smooth(at, if at.w > 40.0 { 10.0 } else { 8.0 }, ink);
+    ui.smooth(at, if at.w > 40.0 { 12.0 } else { 8.0 }, ink);
     ui.press(key, at, name, f)
 }
 
@@ -130,19 +132,28 @@ fn chevron(ui: &mut Ui, at: [f32; 2], (w, h): (f32, f32), width: f32, ink: Color
 // ───────── 上の行 ─────────
 
 fn top(s: &State, ui: &mut Ui) {
-    let x = rect(PANEL.0 - EDGE - 28.0, 12.0, 28.0, 28.0);
+    let x = rect(PANEL.0 - EDGE - 28.0, 14.0, 28.0, 28.0);
     ui.round(x, 14.0, if ui.is_pressed("close") { THUMB } else { PRESSED });
     ui.line([x.x, x.y], &[[9.5, 9.5], [18.5, 18.5]], 2.0, GRAY);
     ui.line([x.x, x.y], &[[18.5, 9.5], [9.5, 18.5]], 2.0, GRAY);
     ui.press("close", x, tr("Back to game", "ゲームに戻る"), |_| pc::close()).help(tr("Back to game (Esc)", "ゲームに戻る（Esc）"));
+    let right = x.x - 20.0;
+    if s.deleting.is_some() {
+        let middle = TOP / 2.0;
+        ui.text(rect(300.0, 0.0, 360.0, TOP), tr("Delete this clip?", "このクリップを消しますか？"), STRONG, Align::Center, LABEL);
+        let x = link(ui, "yes", right, middle, tr("Delete", "消す"), work::delete);
+        link(ui, "no", x - 20.0, middle, tr("Cancel", "やめる"), |s| s.deleting = None);
+        return;
+    }
     match s.saved().filter(|_| s.page == Page::Edit) {
-        Some(c) => clip_bar(s, c, ui, x.x - 20.0),
+        Some(c) => clip_bar(s, c, ui, right),
+        None if s.naming.is_some() => ui.smooth(NAME, 9.0, Color(FIELD, 1.0)),
         None => {
             aside(s, ui);
             // クリップを読んでいる間に、「リプレイ」へ移ったように見せない
             let now = if s.page == Page::Edit && s.loading && s.opening_clip { Page::Library } else { s.page };
             let items = [(tr("Replay", "リプレイ"), Page::Edit), (tr("Clips", "クリップ"), Page::Library), (tr("Settings", "設定"), Page::Settings)];
-            segmented(ui, "tabs", rect((PANEL.0 - 330.0) / 2.0, 10.0, 330.0, 32.0), &items.map(|(name, p)| (name, p == now)), |s, i| match i {
+            segmented(ui, "tabs", rect((PANEL.0 - 330.0) / 2.0, 12.0, 330.0, 32.0), &items.map(|(name, p)| (name, p == now)), |s, i| match i {
                 0 => work::replay(s),
                 1 => work::library(s),
                 _ => s.go(Page::Settings),
@@ -162,11 +173,11 @@ fn aside(s: &State, ui: &mut Ui) {
     let links = offer.is_some() || older.is_some() || newer.is_some();
     // 録れていないことは、リンクより上に出す
     if let Some(t) = &trouble {
-        let at = if links { rect(EDGE, 6.0, W, 18.0) } else { rect(EDGE, 0.0, W, TOP) };
+        let at = if links { rect(EDGE, 8.0, W, 18.0) } else { rect(EDGE, 0.0, W, TOP) };
         ui.words(at, t.clone(), FOOT, Align::Left, if links { 1 } else { 2 }, GRAY);
         ui.area("trouble", at, t.clone()).help(t.clone());
     }
-    let middle = if trouble.is_some() { 36.0 } else { TOP / 2.0 };
+    let middle = if trouble.is_some() { 40.0 } else { TOP / 2.0 };
     let mut x = EDGE;
     let mut add = |ui: &mut Ui, key: &str, words: String, f: Box<dyn Fn(&mut State)>| {
         let w = ui.width(&words, BODY).min(EDGE + W - x);
@@ -187,29 +198,20 @@ fn aside(s: &State, ui: &mut Ui) {
 }
 
 /// 名前の入力欄。
-pub const NAME: Rect = rect((PANEL.0 - 360.0) / 2.0, 10.0, 360.0, 32.0);
+pub const NAME: Rect = rect((PANEL.0 - 360.0) / 2.0, 12.0, 360.0, 32.0);
 
 /// 保存済みのクリップを開いているとき。左で戻り、中央に名前、右に操作。
 fn clip_bar(s: &State, c: &Clip, ui: &mut Ui, right: f32) {
     let middle = TOP / 2.0;
-    if s.confirming_delete {
-        ui.text(rect(300.0, 0.0, 360.0, TOP), tr("Delete this clip?", "このクリップを消しますか？"), STRONG, Align::Center, LABEL);
-        let x = link(ui, "yes", right, middle, tr("Delete", "消す"), work::delete);
-        link(ui, "no", x - 20.0, middle, tr("Cancel", "やめる"), |s| s.confirming_delete = false);
-        return;
-    }
     let words = tr("Clips", "クリップ");
-    let back = rect(EDGE, 10.0, 16.0 + ui.width(words, BODY), 32.0);
+    let back = rect(EDGE, 12.0, 16.0 + ui.width(words, BODY), 32.0);
     let ink = if ui.is_pressed("back") { Color(TINT.0, 0.5) } else { TINT };
-    ui.line([EDGE, 17.0], &[[8.5, 2.0], [2.0, 9.0], [8.5, 16.0]], 2.2, ink);
-    ui.text(rect(EDGE + 16.0, 10.0, back.w - 16.0, 32.0), words, BODY, Align::Left, ink);
+    ui.line([EDGE, 19.0], &[[8.5, 2.0], [2.0, 9.0], [8.5, 16.0]], 2.2, ink);
+    ui.text(rect(EDGE + 16.0, 12.0, back.w - 16.0, 32.0), words, BODY, Align::Left, ink);
     ui.press("back", back, words, work::library);
-    let x = link(ui, "delete", right, middle, tr("Delete", "消す"), |s| s.confirming_delete = true);
-    let x = link(ui, "show", x - 20.0, middle, tr("Show file", "場所を開く"), |s| {
-        if let Some(p) = s.saved().map(Clip::path) {
-            work::reveal(s, &p);
-        }
-    });
+    let x = link(ui, "delete", right, middle, tr("Delete", "消す"), |s| s.deleting = s.saved().cloned());
+    let clip = c.clone();
+    let x = link(ui, "facts", x - 20.0, middle, tr("Info", "情報"), move |s| work::facts(s, clip.clone()));
     if s.naming.is_some() {
         return ui.smooth(NAME, 9.0, Color(FIELD, 1.0));
     }
@@ -217,16 +219,184 @@ fn clip_bar(s: &State, c: &Clip, ui: &mut Ui, right: f32) {
     let room = (PANEL.0 / 2.0 - back.right()).min(x - PANEL.0 / 2.0) - 16.0;
     let name = c.info.name.clone();
     let w = ui.width(&name, STRONG).min(room * 2.0);
-    let at = rect((PANEL.0 - w) / 2.0, 10.0, w, 32.0);
+    let at = rect((PANEL.0 - w) / 2.0, 12.0, w, 32.0);
     ui.text(at, name.clone(), STRONG, Align::Center, LABEL);
-    ui.press("rename", at, name.clone(), move |s| s.naming = Some(name.clone())).help(tr("Rename", "名前を変える"));
+    ui.press("rename", at, name.clone(), |s| s.naming = s.saved().cloned()).help(tr("Rename", "名前を変える"));
 }
 
-/// 結果やエラー。上から少しの間だけ出る。
+/// 結果やエラー。上から少しの間だけ出る。待たせる仕事をしている間は、進み具合を出す。
 fn banner(s: &State, ui: &mut Ui) {
-    let Some(n) = &s.note else { return };
     let from = ui.items.len();
-    card(ui, &n.text, FOOT, 520.0, |w, h| rect((PANEL.0 - w) / 2.0, TOP + 8.0, w, h), (EDGE, 11.0));
+    let place = |w: f32, h: f32| rect((PANEL.0 - w) / 2.0, TOP + 12.0, w, h);
+    if let Some(n) = &s.note {
+        card(ui, &n.text, FOOT, 520.0, place, (EDGE, 11.0));
+    } else if let Some(j) = s.copying.as_ref().filter(|j| j.small || j.began.elapsed().as_millis() > 300) {
+        let percent = (j.progress.part() * 100.0) as u32;
+        let mb = s.config.copy_mb;
+        let words = if j.small { tf!("Fitting into {mb} MB… {percent}%", "{mb}MBに縮めています {percent}%") } else { tf!("Copying… {percent}%", "コピーしています {percent}%") };
+        let stop = tr("Cancel", "中止");
+        // 数字が増えても、幅を変えない
+        let (w, end) = (ui.width(&words.replace(|c: char| c.is_ascii_digit(), "0"), FOOT.digits()) + 10.0, ui.width(stop, PICK));
+        let at = place(w + end + EDGE * 2.0 + 12.0, 40.0);
+        ui.shadow(rect(at.x, at.y + 4.0, at.w, at.h), 20.0, 14.0, Color(0, 0.5));
+        ui.smooth(at, 20.0, PRESSED);
+        ui.text(rect(at.x + EDGE, at.y, w, at.h), words, FOOT.digits(), Align::Left, LABEL);
+        let link = rect(at.right() - EDGE - end, at.y, end, at.h);
+        ui.text(link, stop, PICK, Align::Left, TINT);
+        ui.press("stop", link.inset(-10.0, 0.0), stop, |s| {
+            if let Some(j) = &s.copying {
+                j.progress.stop();
+            }
+        });
+    }
+    ui.raise(from);
+}
+
+/// メニューの1行。
+struct Choice {
+    key: &'static str,
+    name: &'static str,
+    side: String,
+    /// 選べないときは `None`。
+    does: Option<Box<dyn Fn(&mut State)>>,
+}
+fn choice(key: &'static str, name: &'static str, side: impl Into<String>, f: impl Fn(&mut State) + 'static) -> Choice {
+    Choice { key, name, side: side.into(), does: Some(Box::new(f)) }
+}
+
+/// 開いている間は、後ろのものに触れない。外を押すと閉じる。
+fn cover(ui: &mut Ui, f: impl Fn(&mut State) + 'static) {
+    ui.hits.clear();
+    ui.press("off", rect(0.0, 0.0, PANEL.0, PANEL.1), tr("Close", "閉じる"), f).cursor(Cursor::Arrow);
+}
+
+fn menu(s: &State, ui: &mut Ui) {
+    const ROW: f32 = 44.0;
+    let Some(m) = s.menu.clone() else { return };
+    let mb = |n: u64| format!("{} MB", n.div_ceil(1_000_000));
+    let small = |fits: bool, f: fn(&mut State)| Choice {
+        key: "menu small",
+        name: tr("Copy, compressed", "縮めてコピー"),
+        side: if fits { format!("{} MB", s.config.copy_mb) } else { tr("Too long", "長すぎます").into() },
+        does: fits.then(|| Box::new(f) as Box<dyn Fn(&mut State)>),
+    };
+    let (rows, corner, up) = match m {
+        Menu::Copy | Menu::Save => {
+            let Some(r) = s.reel.as_ref().filter(|_| s.page == Page::Edit) else { return };
+            let at = bars(r.has_voice());
+            if m == Menu::Copy {
+                let fits = zanzo_pc::share::can_shrink(s.limit(), r.to - r.from);
+                let rows = vec![small(fits, |s| work::copy(s, true)), choice("menu copy", tr("Copy as is", "そのままコピー"), mb(r.weight()), |s| work::copy(s, false))];
+                (rows, [at.copy.right(), at.copy.y - 8.0], true)
+            } else {
+                let rows = vec![choice("menu save", tr("Save", "上書き保存"), "", |s| work::save(s, false)), choice("menu new", tr("Save as new clip", "別のクリップとして保存"), "", |s| work::save(s, true))];
+                (rows, [at.save.right(), at.save.y - 8.0], true)
+            }
+        }
+        Menu::Clip(id, at) => {
+            let Some(c) = s.clips.iter().find(|c| c.id == id) else { return };
+            let bytes = c.info.shown_bytes();
+            let with = |f: fn(&mut State, Clip)| {
+                let c = c.clone();
+                move |s: &mut State| f(s, c.clone())
+            };
+            let mut rows = vec![choice("menu open", tr("Open", "開く"), "", with(work::open_clip))];
+            if s.is_big(bytes) {
+                let fits = zanzo_pc::share::can_shrink(s.limit(), c.to() - c.from());
+                let f = with(|s, c| work::copy_clip(s, c, true));
+                rows.push(Choice { does: fits.then(|| Box::new(f) as Box<dyn Fn(&mut State)>), ..small(fits, |_| {}) });
+            }
+            rows.push(choice("menu copy", if s.is_big(bytes) { tr("Copy as is", "そのままコピー") } else { tr("Copy", "コピー") }, mb(bytes), with(|s, c| work::copy_clip(s, c, false))));
+            rows.push(choice("menu facts", tr("Info", "情報"), "", with(work::facts)));
+            rows.push(choice("menu name", tr("Rename", "名前を変える"), "", with(|s, c| s.naming = Some(c))));
+            rows.push(choice("menu delete", tr("Delete", "消す"), "", with(|s, c| s.deleting = Some(c))));
+            (rows, at, false)
+        }
+    };
+    cover(ui, |s| s.menu = None);
+    let from = ui.items.len();
+    let wide = rows.iter().map(|r| ui.width(r.name, BODY) + if r.side.is_empty() { 0.0 } else { ui.width(&r.side, BODY) + 28.0 }).fold(168.0, f32::max) + 32.0;
+    let tall = ROW * rows.len() as f32;
+    // 押した所の近くで、パネルからはみ出さない所
+    let (x, y) = if up { (corner[0] - wide, corner[1] - tall) } else { (corner[0], corner[1]) };
+    let at = rect(x.clamp(8.0, PANEL.0 - wide - 8.0), y.clamp(8.0, PANEL.1 - tall - 8.0), wide, tall);
+    ui.shadow(rect(at.x, at.y + 6.0, at.w, at.h), 14.0, 20.0, Color(0, 0.55));
+    ui.smooth(at, 14.0, CELL);
+    let last = rows.len() - 1;
+    for (i, row) in rows.into_iter().enumerate() {
+        let r = rect(at.x, at.y + ROW * i as f32, wide, ROW);
+        if row.does.is_some() && (ui.hover == Some(row.key) || ui.focus == Some(row.key)) {
+            let corner = |on: bool| if on { 14.0 } else { 0.0 };
+            ui.corners(r, [corner(i == 0), corner(i == 0), corner(i == last), corner(i == last)], PRESSED);
+        }
+        if i > 0 {
+            ui.fill(rect(r.x, r.y, r.w, 0.5), LINE);
+        }
+        let inside = r.inset(16.0, 0.0);
+        ui.text(inside, row.name, BODY, Align::Left, if row.does.is_some() { LABEL } else { DIM });
+        ui.text(inside, row.side, BODY.digits(), Align::Right, GRAY);
+        if let Some(f) = row.does {
+            ui.press(row.key, r, row.name, move |s| {
+                s.menu = None;
+                f(s);
+            });
+        }
+    }
+    ui.raise(from);
+}
+
+/// クリップの情報。
+fn facts(s: &State, ui: &mut Ui) {
+    const ROW: f32 = 42.0;
+    const W: f32 = 440.0;
+    let Some(f) = &s.facts else { return };
+    let (c, i) = (&f.clip, &f.clip.info);
+    let long = c.to() - c.from();
+    let codec = if i.format.video_entry.windows(4).any(|w| w == b"hvc1" || w == b"hev1") { "HEVC" } else { "H.264" };
+    let (w, h, fps) = (i.format.width, i.format.height, f.fps.round());
+    let rate = f.size as f64 * 8.0 / 1e6 / zanzo_core::to_secs(long).max(0.1);
+    let sound = match (f.voiced, c.voice()) {
+        (false, _) => tr("Game", "ゲーム").to_string(),
+        (true, true) => tr("Game and my voice", "ゲームと自分の声").into(),
+        (true, false) => tr("Game (my voice is off)", "ゲーム（自分の声は切）").into(),
+    };
+    let secs = |t: Ticks| format!("{:.0}", zanzo_core::to_secs(t));
+    let (before, after) = (secs(f.margin.0), secs(f.margin.1));
+    let mut rows = vec![
+        (tr("Game", "ゲーム"), if i.format.game.is_empty() { i.game.clone() } else { i.format.game.clone() }),
+        (tr("Recorded", "録画した日時"), crate::state::when_text(i.recorded_ms)),
+        (tr("Length", "長さ"), clock_text(long, true)),
+        (tr("Size", "大きさ"), size_text(f.size)),
+        (tr("Video", "映像"), tf!("{w} × {h}, {fps} fps, {codec}, {rate:.0} Mbps", "{w} × {h}・{fps}fps・{codec}・{rate:.0}Mbps")),
+        (tr("Sound", "音"), sound),
+    ];
+    if f.spare > 0 {
+        let size = size_text(f.spare);
+        rows.push((tr("Can be extended by", "あとから広げられる長さ"), tf!("{before} s before, {after} s after ({size})", "前 {before}秒・後 {after}秒（{size}）")));
+    }
+    cover(ui, |s| s.facts = None);
+    let from = ui.items.len();
+    let tall = 52.0 + ROW * rows.len() as f32 + 56.0;
+    let at = rect((PANEL.0 - W) / 2.0, (PANEL.1 - tall) / 2.0, W, tall);
+    ui.fill(rect(0.0, 0.0, PANEL.0, PANEL.1), Color(0, 0.45));
+    ui.shadow(rect(at.x, at.y + 6.0, at.w, at.h), 16.0, 24.0, Color(0, 0.5));
+    ui.smooth(at, 16.0, CELL);
+    ui.text(rect(at.x + EDGE, at.y + 4.0, W - EDGE * 2.0, 48.0), i.name.clone(), STRONG, Align::Center, LABEL);
+    for (n, (name, value)) in rows.into_iter().enumerate() {
+        let r = rect(at.x + EDGE, at.y + 52.0 + ROW * n as f32, W - EDGE * 2.0, ROW);
+        ui.fill(rect(r.x, r.y, r.w, 0.5), LINE);
+        let w = ui.width(name, FOOT) + 16.0;
+        ui.text(r, name, FOOT, Align::Left, GRAY);
+        ui.text(rect(r.x + w, r.y, r.w - w, r.h), value, FOOT.digits(), Align::Right, LABEL);
+    }
+    let foot = rect(at.x + EDGE, at.bottom() - 56.0, W - EDGE * 2.0, 56.0);
+    ui.fill(rect(foot.x, foot.y, foot.w, 0.5), LINE);
+    ui.area("facts body", at, "");
+    let path = c.path();
+    let words = tr("Show file", "場所を開く");
+    let w = ui.width(words, BODY);
+    link_at(ui, "show", rect(foot.x, foot.y + 12.0, w, 32.0), words, move |s| work::reveal(s, &path));
+    link(ui, "done", foot.right(), foot.y + 28.0, tr("Done", "閉じる"), |s| s.facts = None);
     ui.raise(from);
 }
 
@@ -260,35 +430,32 @@ fn record_words(f: &Front) -> String {
 // ───────── 切り抜き ─────────
 
 const SCREEN: Rect = rect(0.0, TOP, PANEL.0, VIDEO);
-/// 映像の下の段。
-const CONTROLS: f32 = TOP + VIDEO + 12.0;
-const STRIP_H: f32 = 52.0;
+/// 映像の下。帯・目盛り・操作の順に、左右をそろえて並べる。
+const STRIP: Rect = rect(EDGE, TOP + VIDEO + 16.0, PANEL.0 - EDGE * 2.0, 56.0);
+const RULER: Rect = rect(EDGE, STRIP.y + STRIP.h, STRIP.w, 30.0);
+const CONTROLS: f32 = RULER.y + RULER.h + 4.0;
+/// 押すものの高さ。
+const TALL: f32 = 44.0;
 
-/// 映像の下に並ぶものの置き場所。上の段と下の段で、縦の線をそろえる。
+/// 一番下の段の置き場所。
 struct Bars {
-    play: Rect,
-    strip: Rect,
     /// 自分の声を録ったときだけ。
     voice: Option<Rect>,
     copy: Rect,
     save: Rect,
 }
+/// コピーと保存の、選び方を出す印の幅。
+const MORE: f32 = 26.0;
 
 fn bars(has_voice: bool) -> Bars {
-    const SQUARE: f32 = 52.0;
-    let square = |x: f32| rect(x, CONTROLS, SQUARE, SQUARE);
-    let save = rect(PANEL.0 - EDGE - 132.0, CONTROLS, 132.0, STRIP_H);
-    let copy = square(save.x - 8.0 - SQUARE);
-    let voice = has_voice.then(|| square(copy.x - 8.0 - SQUARE));
-    let play = square(EDGE);
-    let (left, right) = (play.right() + 12.0, voice.unwrap_or(copy).x - 12.0);
-    Bars { play, strip: rect(left, CONTROLS, right - left, STRIP_H), voice, copy, save }
+    let save = rect(PANEL.0 - EDGE - 140.0, CONTROLS, 140.0, TALL);
+    let copy = rect(save.x - 12.0 - TALL - MORE, CONTROLS, TALL + MORE, TALL);
+    let voice = has_voice.then(|| rect(copy.x - 12.0 - TALL, CONTROLS, TALL, TALL));
+    Bars { voice, copy, save }
 }
 
 /// 帯のうち、映像が並ぶ部分。
-pub fn film(r: &Reel) -> Rect {
-    bars(r.has_voice()).strip.inset(KNOB, 0.0)
-}
+pub const FILM: Rect = STRIP.inset(KNOB, 0.0);
 
 fn editor(s: &State, ui: &mut Ui) {
     let Some(r) = &s.reel else {
@@ -316,32 +483,64 @@ fn editor(s: &State, ui: &mut Ui) {
             ui.press("screen", SCREEN, tr("Play or pause", "再生・一時停止"), |s| s.reel.iter_mut().for_each(Reel::toggle));
         }
     }
+    strip(r, ui);
+    ruler(r, ui);
+    // 時刻は左、動かすものは真ん中（左右の空きの真ん中なので、少し左）、残すものは右
+    ui.text(rect(EDGE + 2.0, CONTROLS, 110.0, TALL), r.label(r.now(), true), BODY.digits(), Align::Left, GRAY);
+    transport(r, ui);
     let at = bars(r.has_voice());
-    play(r, ui, at.play);
-    strip(r, ui, at.strip);
     if let Some(at) = at.voice {
         voice(r, ui, at);
     }
-    copy(s, ui, at.copy);
+    copy(s, r, ui, at.copy);
     save(s, r, ui, at.save);
-    ui.text(rect(at.play.x - 6.0, CONTROLS + 70.0, at.play.w + 12.0, 14.0), r.label(r.now(), true), CLOCK, Align::Center, GRAY);
-    whole(r, ui, rect(at.strip.x, CONTROLS + 56.0, at.strip.w, 28.0));
-    if matches!(r.origin, Origin::Saved(_)) && r.changed() && !s.saving {
-        let words = tr("Save as new", "別に保存");
-        let at = rect(at.save.x, CONTROLS + 66.0, at.save.w, 20.0);
-        ui.text(at, words, FOOT, Align::Center, TINT);
-        ui.press("new", at, words, |s| work::save(s, true)).help("Shift+Enter");
-    }
 }
 
-fn play(r: &Reel, ui: &mut Ui, at: Rect) {
+/// 背景のない印だけのボタン。乗せると下地が出る。
+fn plain(ui: &mut Ui, key: &str, at: Rect, name: &str, help: &str, f: impl Fn(&mut State) + 'static) {
+    let ink = if ui.is_pressed(key) { PRESSED } else if ui.hover == Some(key) { CELL } else { BG };
+    ui.smooth(at, 12.0, ink);
+    ui.press(key, at, name, f).help(help);
+}
+
+/// 音楽プレーヤーと同じ並び。始まりへ・戻る・再生・進む・終わりへ。
+fn transport(r: &Reel, ui: &mut Ui) {
+    const WIDE: f32 = 64.0;
+    const GAP: f32 = 12.0;
+    let one = TALL + GAP;
+    let middle = 430.0;
+    let big = rect(middle - WIDE / 2.0, CONTROLS, WIDE, TALL);
+    let at = |n: f32| if n < 0.0 { rect(big.x + one * n, CONTROLS, TALL, TALL) } else { rect(big.right() + GAP + one * (n - 1.0), CONTROLS, TALL, TALL) };
+    // 左右は、鏡に映した同じ形
+    for (n, key, name, help) in [(-2.0, "start", tr("Go to the start", "始まりへ"), tr("Start (Home)", "始まりへ（Home）")), (2.0, "end", tr("Go to the end", "終わりへ"), tr("End (End)", "終わりへ（End）"))] {
+        let (at, side) = (at(n), if n > 0.0 { 1.0 } else { -1.0 });
+        plain(ui, key, at, name, help, move |s| s.reel.iter_mut().for_each(|r| if side > 0.0 { r.to_end() } else { r.to_start() }));
+        let c = [at.x + TALL / 2.0, at.y + TALL / 2.0];
+        ui.polygon(c, &[[-7.5 * side, -7.5], [4.5 * side, 0.0], [-7.5 * side, 7.5]], LABEL);
+        ui.round(rect(c[0] + 6.5 * side - 1.25, c[1] - 7.5, 2.5, 15.0), 1.0, LABEL);
+    }
+    for (n, key, name) in [(-1.0, "back", tr("Back 10 seconds", "10秒戻る")), (1.0, "ahead", tr("Forward 10 seconds", "10秒進む"))] {
+        let (at, side) = (at(n), if n > 0.0 { 1.0 } else { -1.0 });
+        plain(ui, key, at, name, name, move |s| s.reel.iter_mut().for_each(|r| r.skip(side as Ticks * 10 * SECOND)));
+        let c = [at.x + TALL / 2.0, at.y + TALL / 2.0 + 1.0];
+        const R: f32 = 11.0;
+        // 上から少し進んだ所を空けて、ぐるりと回る。空いた所に矢じり
+        let arc: Vec<[f32; 2]> = (0..=40).map(|i| {
+            let (sin, cos) = ((32.0 + i as f32 / 40.0 * 296.0_f32).to_radians()).sin_cos();
+            [sin * R * side, -cos * R]
+        }).collect();
+        ui.line(c, &arc, 1.8, LABEL);
+        ui.polygon(c, &[[-1.6 * side, -R - 4.2], [4.6 * side, -R], [-1.6 * side, -R + 4.2]], LABEL);
+        ui.text(rect(c[0] - 10.0, c[1] - 7.0, 20.0, 14.0), "10", Style::new(9.5, 700), Align::Center, LABEL);
+    }
     let on = r.player.is_playing();
-    square(ui, "play", at, if on { tr("Pause", "止める") } else { tr("Play", "再生") }, |s| s.reel.iter_mut().for_each(Reel::toggle)).help("Space");
+    square(ui, "play", big, if on { tr("Pause", "止める") } else { tr("Play", "再生") }, |s| s.reel.iter_mut().for_each(Reel::toggle)).help(tr("Play or pause (Space)", "再生・一時停止（Space）"));
+    let c = [big.x + WIDE / 2.0, big.y + TALL / 2.0];
     if on {
-        ui.round(rect(at.x + 18.0, at.y + 16.0, 5.5, 20.0), 1.5, LABEL);
-        ui.round(rect(at.x + 28.5, at.y + 16.0, 5.5, 20.0), 1.5, LABEL);
+        ui.round(rect(c[0] - 7.5, c[1] - 9.0, 5.0, 18.0), 1.5, LABEL);
+        ui.round(rect(c[0] + 2.5, c[1] - 9.0, 5.0, 18.0), 1.5, LABEL);
     } else {
-        ui.polygon([at.x, at.y], &[[19.0, 15.0], [37.0, 26.0], [19.0, 37.0]], LABEL);
+        ui.polygon(c, &[[-6.5, -9.5], [10.0, 0.0], [-6.5, 9.5]], LABEL);
     }
 }
 
@@ -355,12 +554,44 @@ fn copy_mark(ui: &mut Ui, [x, y]: [f32; 2], size: f32, back: Color, ink: Color) 
     ui.round(rect(x + d, y + d, w, h), size * 0.14, ink);
 }
 
-/// 保存しないで、選んだ所をコピーする。
-fn copy(s: &State, ui: &mut Ui, at: Rect) {
-    let words = tr("Copy without saving (Ctrl+C)", "保存せずにコピー（Ctrl+C）");
-    square(ui, "copy", at, words, work::copy).help(words);
-    let back = if ui.is_pressed("copy") { PRESSED } else { CELL };
-    copy_mark(ui, [at.x + 16.0, at.y + 15.0], 20.0, back, if s.copying { Color(0x808080, 1.0) } else { LABEL });
+/// 進み具合を、ボタンの左から塗る。
+fn progress(ui: &mut Ui, at: Rect, job: Option<&Job>) {
+    if let Some(j) = job {
+        ui.clip = Some(rect(at.x, at.y, at.w * j.progress.part(), at.h));
+        ui.smooth(at, 12.0, Color(TINT.0, 0.35));
+        ui.clip = None;
+    }
+}
+
+/// 下向きの小さな山形。選び方のメニューを出す。
+fn more(ui: &mut Ui, key: &str, at: Rect, name: &str, ink: Color, menu: Menu) {
+    let c = [at.x + at.w / 2.0 - 2.0, at.y + at.h / 2.0];
+    ui.line(c, &[[-4.0, -2.0], [0.0, 2.0], [4.0, -2.0]], 1.8, ink);
+    ui.press(key, at, name, move |s| s.menu = Some(menu.clone())).help(name);
+}
+
+/// 保存しないで、選んだ所をコピーする。大きいときは、縮めるかどうかも選べる。
+fn copy(s: &State, r: &Reel, ui: &mut Ui, at: Rect) {
+    let big = s.is_big(r.weight());
+    // 選んだ長さで大きさが変わっても、ボタンは動かさない
+    let icon = if big { rect(at.x, at.y, at.w - MORE, at.h) } else { at };
+    let mb = s.config.copy_mb;
+    let help = if big { tf!("Copy within {mb} MB (Ctrl+C)", "{mb}MBに縮めてコピー（Ctrl+C）") } else { tr("Copy without saving (Ctrl+C)", "保存せずにコピー（Ctrl+C）").into() };
+    let ink = if ui.is_pressed("copy") { PRESSED } else { CELL };
+    ui.smooth(at, 12.0, ink);
+    progress(ui, at, s.copying.as_ref());
+    let hit = ui.press("copy", icon, help.clone(), |s| work::copy(s, true)).help(help);
+    if big {
+        hit.right(|s, d| {
+            if d.phase == Phase::Down {
+                s.menu = Some(Menu::Copy);
+            }
+        });
+    }
+    copy_mark(ui, [icon.x + icon.w / 2.0 - 9.0, at.y + 12.0], 19.0, ink, if s.copying.is_some() { Color(0x9d9da3, 1.0) } else { LABEL });
+    if big {
+        more(ui, "copy more", rect(icon.right(), at.y, MORE, at.h), tr("Ways to copy", "コピーのしかた"), GRAY, Menu::Copy);
+    }
 }
 
 /// 自分の声を入れるか。声を録ったときだけ出る。
@@ -369,7 +600,7 @@ fn voice(r: &Reel, ui: &mut Ui, at: Rect) {
     square(ui, "voice", at, words, work::toggle_voice).help(words).on(r.voice);
     // 半透明だと、重なった所だけ濃くなる
     let ink = if r.voice { TINT } else { Color(0x9d9da3, 1.0) };
-    let o = [at.x, at.y];
+    let o = [at.x - 4.0, at.y - 4.0];
     ui.round(rect(o[0] + 21.5, o[1] + 13.0, 9.0, 16.0), 4.5, ink);
     let cup: Vec<[f32; 2]> = (0..=16).map(|i| (i as f32 / 16.0 * std::f32::consts::PI).sin_cos()).map(|(y, x)| [26.0 - x * 9.0, 25.0 + y * 8.6]).collect();
     ui.line(o, &cup, 2.0, ink);
@@ -384,34 +615,43 @@ fn voice(r: &Reel, ui: &mut Ui, at: Rect) {
 /// 残す長さを、そのままボタンに書く。
 fn save(s: &State, r: &Reel, ui: &mut Ui, at: Rect) {
     let secs = zanzo_core::to_secs(r.to - r.from);
-    let words = if s.saving {
-        tr("Saving…", "保存中…").into()
+    let words = if let Some(j) = &s.saving {
+        let percent = (j.progress.part() * 100.0) as u32;
+        // すぐ終わるものに、数字をちらつかせない
+        if j.began.elapsed().as_millis() > 300 { tf!("Saving {percent}%", "保存中 {percent}%") } else { tr("Saving…", "保存中…").into() }
     } else if !r.changed() {
         tr("Saved", "保存済み").into()
-    } else if secs < 10.0 {
+    } else if secs < 59.95 {
         tf!("Save {secs:.1} s", "{secs:.1}秒を保存")
-    } else if secs < 59.5 {
-        tf!("Save {secs:.0} s", "{secs:.0}秒を保存")
     } else {
         let long = clock_text(r.to - r.from, false);
-        tf!("Save {long}", "{long} を保存")
+        tf!("Save {long}", "{long}を保存")
     };
-    if !s.saving && r.changed() {
-        filled(ui, "save", at, &words, |s| work::save(s, false)).help("Enter");
-    } else {
-        ui.smooth(at, 10.0, CELL);
-        ui.text(at, words, STRONG, Align::Center, GRAY);
+    if s.saving.is_some() || !r.changed() {
+        ui.smooth(at, 12.0, CELL);
+        progress(ui, at, s.saving.as_ref());
+        return ui.text(at, words, STRONG.digits(), Align::Center, GRAY);
     }
+    if !matches!(r.origin, Origin::Saved(_)) {
+        filled(ui, "save", at, &words, |s| work::save(s, false)).help("Enter");
+        return;
+    }
+    // 切り直しは、上書きするか、別に残すかを選べる
+    let main = rect(at.x, at.y, at.w - MORE, at.h);
+    ui.smooth(at, 12.0, TINT);
+    ui.text(rect(main.x + 4.0, main.y, main.w, main.h), words, STRONG.digits(), Align::Center, BLACK);
+    ui.press("save", main, tr("Save", "保存"), |s| work::save(s, false)).help("Enter");
+    more(ui, "save more", rect(main.right(), at.y, MORE, at.h), tr("Ways to save", "保存のしかた"), BLACK, Menu::Save);
 }
 
 /// つまみの幅。残す範囲の外側に付けるので、端のコマを隠さない。
 const KNOB: f32 = 14.0;
-/// 枠の線。つかむと、長さを変えずに範囲ごと動く。
+/// 残す範囲の、上下の枠の太さ。
 const RAIL: f32 = 3.0;
 
-fn strip(r: &Reel, ui: &mut Ui, at: Rect) {
-    let film = at.inset(KNOB, 0.0);
-    ui.smooth(at, 8.0, WELL);
+fn strip(r: &Reel, ui: &mut Ui) {
+    let (at, film) = (STRIP, FILM);
+    ui.smooth(at, 10.0, WELL);
     let x = |place: f32| film.x + place * film.w;
     let (a, b) = (r.place(r.from), r.place(r.to));
     ui.clip = Some(film);
@@ -429,8 +669,9 @@ fn strip(r: &Reel, ui: &mut Ui, at: Rect) {
         }
     }
     ui.clip = None;
-    for m in r.marks.iter().map(|m| r.place(*m)).filter(|x| (0.0..=1.0).contains(x)) {
-        ui.round(rect(x(m) - 3.0, at.y + 6.0, 6.0, 6.0), 3.0, LABEL);
+    let seen = |place: &f32| (-0.0005..=1.0005).contains(place);
+    for m in r.marks.iter().map(|m| r.place(*m)).filter(seen) {
+        ui.round(rect(x(m) - 3.0, at.y + 7.0, 6.0, 6.0), 3.0, LABEL);
     }
     if right > left {
         for y in [at.y, at.bottom() - RAIL] {
@@ -438,131 +679,123 @@ fn strip(r: &Reel, ui: &mut Ui, at: Rect) {
         }
     }
     // 山形の印は、つまみを動かす向き
-    for (place, side, corners, d) in [(a, -KNOB, [6.0, 0.0, 0.0, 6.0], 1.8), (b, 0.0, [0.0, 6.0, 6.0, 0.0], -1.8)] {
-        if (0.0..=1.0).contains(&place) {
+    for (place, side, corners, d) in [(a, -KNOB, [8.0, 0.0, 0.0, 8.0], 1.8), (b, 0.0, [0.0, 8.0, 8.0, 0.0], -1.8)] {
+        let middle = at.y + at.h / 2.0;
+        if seen(&place) {
             let k = rect(x(place) + side, at.y, KNOB, at.h);
             ui.corners(k, corners, TINT);
-            let c = k.x + KNOB / 2.0;
-            ui.line([c, k.y], &[[d, 20.0], [-d, 26.0], [d, 32.0]], 2.0, BLACK);
+            ui.line([k.x + KNOB / 2.0, middle], &[[d, -6.0], [-d, 0.0], [d, 6.0]], 2.0, BLACK);
+        } else {
+            // 見えていないつまみが、どちらにあるか
+            let (c, d) = if place < 0.0 { (at.x + KNOB / 2.0, 2.0) } else { (at.right() - KNOB / 2.0, -2.0) };
+            ui.line([c, middle], &[[d, -5.0], [-d, 0.0], [d, 5.0]], 2.0, TINT);
+        }
+    }
+    let trimming = r.pull.filter(|p| matches!(p.grab, Grab::From | Grab::To));
+    if let Some(p) = trimming {
+        // つかむ前に見ていた所。端が吸い付く
+        let ghost = r.place(if p.grab == Grab::From { p.ghost.0 } else { p.ghost.1 });
+        if seen(&ghost) {
+            ui.fill(rect(x(ghost) - 0.75, at.y, 1.5, at.h), Color(0xffffff, 0.6));
         }
     }
     let now = r.place(r.now());
-    if (0.0..=1.0).contains(&now) {
+    if trimming.is_none() && seen(&now) {
         ui.round(rect(x(now) - 1.5, at.y - 3.0, 3.0, at.h + 6.0), 1.5, LABEL);
     }
-    // つまみは帯の外側に付くので、その分だけ広く受け取る
-    let width = film.w;
-    ui.drag("strip", at, tr("Part to keep", "残す範囲"), drag_strip).wheel(move |s: &mut State, w: Wheel| {
-        let Some(r) = &mut s.reel else { return };
-        if w.ctrl {
-            r.zoom(((w.x - KNOB) / width).clamp(0.0, 1.0), if w.dy > 0.0 { 0.8 } else { 1.25 });
-        } else {
-            let turn = if w.dy.abs() > w.dx.abs() { w.dy } else { w.dx };
-            r.pan(-turn / width * 1.5);
+    if let Some(p) = trimming {
+        let (name, t) = if p.grab == Grab::From { (tr("Start", "始まり"), r.from) } else { (tr("End", "終わり"), r.to) };
+        let (at, long) = (r.label(t, true), clock_text(r.to - r.from, true));
+        let words = tf!("{name} {at}   Length {long}", "{name} {at}　長さ {long}");
+        let from = ui.items.len();
+        let w = ui.width(&words, BODY.digits()) + 32.0;
+        let card = rect((PANEL.0 - w) / 2.0, STRIP.y - 16.0 - 48.0, w, 36.0);
+        ui.smooth(card, 18.0, Color(0, 0.65));
+        ui.text(card, words, BODY.digits(), Align::Center, LABEL);
+        ui.raise(from);
+    }
+    ui.drag("strip", at, tr("Timeline", "タイムライン"), |s, d| {
+        // つまみは範囲の外側に付いている。見えていない側を押したら、そこを出す
+        let grab = |r: &Reel| {
+            let x = d.x - KNOB;
+            if x < 0.0 && r.place(r.from) < 0.0 { Grab::From } else if x > FILM.w && r.place(r.to) > 1.0 { Grab::To } else { Grab::Head }
+        };
+        let far = s.reel.as_ref().map_or(Grab::Head, grab);
+        match (&mut s.reel, far) {
+            (Some(r), Grab::From) if d.phase == Phase::Down && r.pull.is_none() => r.to_start(),
+            (Some(r), Grab::To) if d.phase == Phase::Down && r.pull.is_none() => r.to_end(),
+            _ => pull(s, Grab::Head, &d, KNOB),
         }
-    });
-    // つまみの上では、動かせる向きを見せる。つかむのは帯と同じ
-    for (key, place, side) in [("from", a, -KNOB), ("to", b, 0.0)] {
-        if (0.0..=1.0).contains(&place) {
-            let k = rect(x(place) + side, at.y, KNOB, at.h).inset(-5.0, 0.0);
-            let off = k.x - at.x;
-            ui.drag(key, k, "", move |s, d| drag_strip(s, Drag { x: d.x + off, w: width + KNOB * 2.0, ..d })).cursor(Cursor::Sides);
+    }).wheel(turn).right(|s, d| pull(s, Grab::Pan, &d, KNOB));
+    for (key, name, place, side, grab) in [("from", tr("Start", "始まり"), a, -KNOB, Grab::From), ("to", tr("End", "終わり"), b, 0.0, Grab::To)] {
+        if seen(&place) {
+            let k = rect(x(place) + side, at.y, KNOB, at.h);
+            // 外側だけを広く受け取る。内側は、押した所へ飛ぶほうが自然
+            let k = if grab == Grab::From { rect(k.x - 6.0, k.y, k.w + 10.0, k.h) } else { rect(k.x - 4.0, k.y, k.w + 10.0, k.h) };
+            let off = FILM.x - k.x;
+            ui.drag(key, k, name, move |s, d| pull(s, grab, &d, off)).cursor(Cursor::Sides).right(move |s, d| pull(s, Grab::Pan, &d, off));
         }
     }
 }
 
-fn drag_strip(s: &mut State, d: Drag) {
+/// 帯の上の操作。`left` は、受け取る所の左端から見た、帯の始まり。
+fn pull(s: &mut State, grab: Grab, d: &Drag, left: f32) {
     let Some(r) = &mut s.reel else { return };
-    let (x, width) = (d.x - KNOB, (d.w - KNOB * 2.0).max(1.0));
-    let t = r.at(x / width);
-    if d.phase == Phase::Down {
-        r.player.pause();
-        // つまみは範囲の外側に付いている
-        let (a, b) = (r.place(r.from) * width - x, x - r.place(r.to) * width);
-        let near = |past: f32| (-5.0..=KNOB + 5.0).contains(&past);
-        let edge = d.y < RAIL + 4.0 || d.y > STRIP_H - RAIL - 4.0;
-        r.grab = Some(if near(a) && (!near(b) || a.abs() < b.abs()) {
-            Grab::From(t - r.from)
-        } else if near(b) {
-            Grab::To(t - r.to)
-        } else if edge && (r.from..r.to).contains(&t) {
-            Grab::All(t - r.from)
-        } else {
-            Grab::Head
-        });
-    }
-    let show = match r.grab {
-        Some(Grab::From(off)) => {
-            r.set_from(t - off);
-            r.from
+    match d.phase {
+        Phase::Down => r.grab(grab, d.x - left, FILM.w),
+        Phase::Move => r.pull_to(d.x - left),
+        Phase::Up => {
+            r.pull_to(d.x - left);
+            r.release();
         }
-        Some(Grab::To(off)) => {
-            r.set_to(t - off);
-            r.to
-        }
-        Some(Grab::All(off)) => {
-            r.slide(t - off);
-            r.from
-        }
-        _ => t,
-    };
-    let done = d.phase == Phase::Up;
-    // 見えている端まで引いたら、続きが見えるように広げる
-    if done && matches!(r.grab, Some(Grab::From(_) | Grab::To(_))) {
-        let near = (r.view.1 - r.view.0) / 50;
-        if r.from - r.view.0 < near && r.view.0 > r.span().0 || r.view.1 - r.to < near && r.view.1 < r.span().1 {
-            r.fit();
-        }
-    }
-    r.seek(show, done);
-    if done {
-        r.grab = None;
     }
 }
 
-/// 録画全体の中で、残す範囲がどこにあるか。押した所へ範囲が動く。
-fn whole(r: &Reel, ui: &mut Ui, at: Rect) {
-    let (s, e) = r.span();
-    let len = (e - s).max(1) as f64;
-    let x = |t: Ticks| at.x + ((t - s) as f64 / len) as f32 * at.w;
-    const H: f32 = 4.0;
-    // 帯に全部が出ているなら、同じことを2度は見せない
-    if r.view != (s, e) {
-        let bar = rect(at.x, at.y + 5.0, at.w, H);
-        let part = |a: Ticks, b: Ticks| rect(x(a), bar.y, (x(b) - x(a)).max(6.0), H);
-        ui.round(bar, H / 2.0, TRACK);
-        // 帯に見えているのは、全体のうちのここ
-        ui.round(part(r.view.0, r.view.1), H / 2.0, THUMB);
-        ui.round(part(r.from, r.to), H / 2.0, TINT);
-        for m in r.marks.iter().filter(|m| (s..=e).contains(*m)) {
-            ui.round(rect(x(*m), bar.y, H, H), H / 2.0, LABEL);
-        }
-        ui.drag("whole", rect(at.x, at.y, at.w, 14.0), tr("Whole recording", "録画全体"), |s: &mut State, d: Drag| {
-            let Some(r) = &mut s.reel else { return };
-            if d.phase == Phase::Down {
-                r.player.pause();
-            }
-            let (a, b) = r.span();
-            let t = a + ((b - a) as f64 * f64::from((d.x / d.w.max(1.0)).clamp(0.0, 1.0))) as Ticks;
-            if d.phase == Phase::Down {
-                // 範囲の中をつかんだら、触れただけでは動かさない。外を押したら、真ん中をそこへ
-                let inside = (r.from..r.to).contains(&t);
-                r.grab = Some(Grab::All(if inside { t - r.from } else { (r.to - r.from) / 2 }));
-            }
-            let Some(Grab::All(off)) = r.grab else { return };
-            // 見ている所と、残す所を離さない
-            r.slide(t - off);
-            r.go((r.from + r.to) / 2);
-            r.seek(r.from, d.phase == Phase::Up);
-            if d.phase == Phase::Up {
-                r.grab = None;
-            }
-        });
+/// 帯の上でホイールを回す。縦は拡大、横（と Shift）は横送り。
+fn turn(s: &mut State, w: Wheel) {
+    let Some(r) = &mut s.reel else { return };
+    if w.dy.abs() > w.dx.abs() {
+        r.zoom(w.x - KNOB, FILM.w, 1.5_f32.powf(-w.dy / 40.0));
+    } else {
+        r.pan(-w.dx / FILM.w * 2.5);
     }
-    // 時刻は、線の下の両端
-    let under = rect(at.x, at.y + 14.0, at.w, 14.0);
-    ui.text(under, r.label(s, false), CLOCK, Align::Left, GRAY);
-    ui.text(under, r.label(e, false), CLOCK, Align::Right, GRAY);
+}
+
+/// 帯の下の目盛り。引くと横に送れる。
+fn ruler(r: &Reel, ui: &mut Ui) {
+    let words = if r.shows_all() { tr("Selection", "範囲を拡大") } else { tr("Show all", "全体を見る") };
+    let w = ui.width(words, FOOT);
+    let button = rect(RULER.right() - w, RULER.y + 5.0, w, 26.0);
+    // 目盛りの間隔と、その間を何等分するか
+    const STEPS: [(Ticks, Ticks); 12] = [(1, 5), (2, 2), (5, 5), (10, 5), (20, 4), (50, 5), (100, 5), (300, 3), (600, 6), (1200, 4), (3000, 5), (6000, 5)];
+    let (a, b) = r.view;
+    let px = f64::from(FILM.w) / (b - a).max(1) as f64;
+    let (step, parts) = STEPS.into_iter().map(|(s, n)| (s * SECOND / 10, n)).find(|s| s.0 as f64 * px >= 84.0).unwrap_or((1200 * SECOND, 4));
+    let (small, zero) = (step / parts, r.zero());
+    let first = (a - zero).div_euclid(small) + i64::from((a - zero).rem_euclid(small) > 0);
+    for n in (first..).take_while(|n| zero + n * small <= b) {
+        let t = zero + n * small;
+        let x = FILM.x + ((t - a) as f64 * px) as f32;
+        let big = n % parts == 0;
+        ui.fill(rect(x - 0.5, RULER.y + 5.0, 1.0, if big { 5.0 } else { 3.0 }), if big { GRAY } else { DIM });
+        if big {
+            let words = if step < SECOND { ruler_text(t - zero) } else { clock_text(t - zero, false) };
+            let w = ui.width(&words, CLOCK) + 2.0;
+            let at = rect((x - w / 2.0).max(FILM.x), RULER.y + 11.0, w, 14.0);
+            if at.right() < button.x - 12.0 {
+                ui.text(at, words, CLOCK, Align::Center, GRAY);
+            }
+        }
+    }
+    ui.drag("ruler", RULER, tr("Scroll the timeline", "横に送る"), |s, d| pull(s, Grab::Pan, &d, KNOB)).wheel(turn).cursor(Cursor::Sides);
+    let ink = if ui.is_pressed("flip") { Color(TINT.0, 0.5) } else { TINT };
+    ui.text(button, words, FOOT, Align::Left, ink);
+    ui.press("flip", button.inset(-6.0, 0.0), words, |s| s.reel.iter_mut().for_each(Reel::flip)).help("F");
+}
+/// `-0:07.3`
+fn ruler_text(t: Ticks) -> String {
+    let n = (t.abs() + SECOND / 20) * 10 / SECOND;
+    format!("{}{}:{:02}.{}", if t < 0 && n > 0 { "-" } else { "" }, n / 600, n / 10 % 60, n % 10)
 }
 
 // ───────── 送れる所 ─────────
@@ -595,9 +828,9 @@ fn scrollbar(ui: &mut Ui, at: Rect, s: crate::scene::Scroll, set: impl Fn(&mut S
 // ───────── 一覧 ─────────
 
 /// 3列。左右は、見出しや他のページと同じ線にそろえる。大きさは隙間を含む。
-const TILE: (f32, f32) = (312.0, 179.0);
+const TILE: (f32, f32) = ((PANEL.0 - EDGE * 2.0 + GAP) / 3.0, (PANEL.0 - EDGE * 2.0 - GAP * 2.0) / 3.0 * 9.0 / 16.0 + GAP);
 /// 絵どうしの隙間。
-const GAP: f32 = 8.0;
+const GAP: f32 = 12.0;
 const DAY: f32 = 44.0;
 
 fn library(s: &mut State, ui: &mut Ui) {
@@ -664,8 +897,8 @@ fn importer(s: &State, ui: &mut Ui) -> f32 {
 fn tile(s: &State, c: &Clip, ui: &mut Ui, at: Rect) {
     let (key, copy) = (format!("clip {}", c.id), format!("copy {}", c.id));
     match s.covers.get(&c.id).and_then(Option::as_ref) {
-        Some(p) => ui.picture(at, 10.0, p),
-        None => ui.round(at, 10.0, CELL),
+        Some(p) => ui.picture(at, 12.0, p),
+        None => ui.round(at, 12.0, CELL),
     }
     let long = clock_text(c.to() - c.from(), false);
     let w = ui.width(&long, PICK.digits()) + 10.0;
@@ -673,16 +906,23 @@ fn tile(s: &State, c: &Clip, ui: &mut Ui, at: Rect) {
     ui.round(tag, 4.0, Color(0, 0.45));
     ui.text(tag, long, PICK.digits(), Align::Center, LABEL);
     let id = c.id.clone();
+    let right = |id: String, at: Rect| move |s: &mut State, d: Drag| {
+        if d.phase == Phase::Down {
+            s.menu = Some(Menu::Clip(id.clone(), [at.x + d.x, at.y + d.y]));
+        }
+    };
+    // 送って一部が隠れていると、触れる所の左上は絵の左上と違う
+    let seen = ui.clip.map_or(at, |c| c.cross(&at));
     ui.press(key.clone(), at, c.info.name.clone(), move |s| {
         if let Some(c) = s.clips.iter().find(|c| c.id == id).cloned() {
             work::open_clip(s, c);
         }
-    });
+    }).right(right(c.id.clone(), seen));
     // 乗せたときだけ出る。開かずに、そのままコピーできる
     let on = |k: Option<&str>| k.is_some_and(|k| k == key || k == copy);
     if on(ui.hover) || on(ui.focus) {
         let (r, one) = (rect(at.right() - 38.0, at.y + 6.0, 32.0, 32.0), c.clone());
-        square(ui, &copy, r, tr("Copy", "コピー"), move |s| work::copy_clip(s, one.clone())).help(tr("Copy", "コピー"));
+        square(ui, &copy, r, tr("Copy", "コピー"), move |s| work::copy_clip(s, one.clone(), true)).help(tr("Copy", "コピー")).right(right(c.id.clone(), r));
         let back = if ui.is_pressed(&copy) { PRESSED } else { CELL };
         copy_mark(ui, [r.x + 9.0, r.y + 8.0], 14.0, back, LABEL);
     }
@@ -945,7 +1185,7 @@ mod tests {
         let h = find(s, key);
         let Does::Drag(f) = h.does else { panic!("{key}") };
         for (phase, d) in [(Phase::Down, 0.0), (Phase::Move, by / 2.0), (Phase::Move, by), (Phase::Up, by)] {
-            f(s, Drag { phase, x: x + d, y: 26.0, w: h.at.w });
+            f(s, Drag { phase, x: x + d, y: 26.0 });
         }
     }
 
@@ -971,27 +1211,146 @@ mod tests {
         }
     }
 
+    fn reel(s: &mut State) -> &mut Reel {
+        s.reel.as_mut().unwrap()
+    }
+    /// 見える範囲が落ち着くまで進める。
+    fn settle(s: &mut State) {
+        let mut n = 0;
+        while reel(s).glide(f64::from(n) / 60.0) {
+            n += 1;
+            assert!(n < 300, "止まらない");
+        }
+    }
+    fn spin(s: &mut State, x: f32, dy: f32) {
+        find(s, "strip").wheel.unwrap()(s, Wheel { x, dx: 0.0, dy });
+        settle(s);
+    }
+
     #[test]
-    fn the_strip_trims_moves_and_seeks() {
+    fn the_strip_trims_and_seeks() {
         let mut s = state();
-        let r = s.reel.as_ref().unwrap();
-        let (from, to, width) = (r.from, r.to, film(r).w);
-        assert_eq!((from, to), (r.span().1 - 30 * S, r.span().1));
-        assert!((find(&mut s, "strip").at.w - KNOB * 2.0 - width).abs() < 0.01);
-        let per = |s: &State| (s.reel.as_ref().unwrap().view.1 - s.reel.as_ref().unwrap().view.0) as f64 / f64::from(width);
-        // 左のつまみを右へ。触れただけでは動かない
+        let (from, to) = (reel(&mut s).from, reel(&mut s).to);
+        assert_eq!((from, to), (reel(&mut s).span().1 - 30 * S, reel(&mut s).span().1));
+        let frame = S / 60;
+        // 触れただけでは動かない
         pull(&mut s, "from", 10.0, 0.0);
-        assert!((s.reel.as_ref().unwrap().from - from).abs() < S / 100);
-        let by = (per(&s) * 50.0) as i64;
+        assert_eq!(reel(&mut s).from, from);
+        let per = (reel(&mut s).view.1 - reel(&mut s).view.0) as f64 / f64::from(FILM.w);
         pull(&mut s, "from", 10.0, 50.0);
-        let r = s.reel.as_ref().unwrap();
-        assert!((r.from - from - by).abs() < S / 100 && r.to == to && r.grab.is_none());
+        let r = reel(&mut s);
+        assert!((r.from - from - (per * 50.0) as i64).abs() <= frame && r.to == to && r.pull.is_none());
+        // コマの境目にそろう
+        assert_eq!(r.from % frame, 0);
         // 帯の途中を押すと、範囲は変えずに位置だけが動く
         let (a, b) = (r.from, r.to);
-        pull(&mut s, "strip", KNOB + width / 2.0, 30.0);
-        let r = s.reel.as_ref().unwrap();
+        pull(&mut s, "strip", KNOB + FILM.w / 2.0, 30.0);
+        let r = reel(&mut s);
         assert_eq!((r.from, r.to), (a, b));
-        assert!((r.now() - r.at(0.5 + 30.0 / width)).abs() < S / 50);
+        assert!((r.now() - r.at(0.5 + 30.0 / FILM.w)).abs() < S / 50);
+        // 終わりのつまみは、見ているコマの終わりに吸い付く
+        reel(&mut s).seek(90 * S + S / 200);
+        let x = reel(&mut s).place(90 * S) - reel(&mut s).place(to);
+        pull(&mut s, "to", 6.0, x * FILM.w + 3.0);
+        let r = reel(&mut s);
+        assert_eq!(r.to, r.media.frame_at(90 * S + S / 200).unwrap().1);
+    }
+
+    #[test]
+    fn the_wheel_zooms_around_what_is_under_it() {
+        let mut s = state();
+        let r = reel(&mut s);
+        let (from, x) = (r.from, r.place(r.from) * FILM.w);
+        // つまみの上で回すと、つまみは動かない
+        for _ in 0..30 {
+            spin(&mut s, KNOB + x - 6.0, 40.0);
+            assert!((reel(&mut s).place(from) * FILM.w - x).abs() < 0.5);
+        }
+        assert_eq!(reel(&mut s).view.1 - reel(&mut s).view.0, S);
+        // 1秒の幅では、細かい絵を並べる
+        assert_eq!(reel(&mut s).step(), S / 10);
+        for _ in 0..30 {
+            spin(&mut s, 300.0, -40.0);
+        }
+        assert!(reel(&mut s).shows_all());
+        press(&mut s, "flip");
+        settle(&mut s);
+        let r = reel(&mut s);
+        assert!(!r.shows_all() && r.view.0 < r.from && r.view.1 >= r.to);
+        // 横に送っても、長さは変わらない
+        let (a, b) = r.view;
+        pull(&mut s, "ruler", 400.0, 200.0);
+        let r = reel(&mut s);
+        assert!(r.view.0 < a && r.view.1 - r.view.0 == b - a && r.pull.is_none());
+    }
+
+    #[test]
+    fn pushing_a_handle_against_the_edge_widens_the_view() {
+        let mut s = state();
+        let r = reel(&mut s);
+        let x = r.place(r.from) * FILM.w;
+        for _ in 0..4 {
+            spin(&mut s, KNOB + x - 6.0, 40.0);
+        }
+        let (view, to) = (reel(&mut s).view, reel(&mut s).to);
+        let r = reel(&mut s);
+        r.grab(Grab::From, x, FILM.w);
+        r.pull_to(-60.0);
+        // 動かさなくても、押し付けている間は広がり続ける
+        let clock = |n: i32| f64::from(n) / 60.0;
+        assert!((0..40).all(|n| r.glide(clock(n)) || r.view.0 == 0));
+        assert!(r.view.0 < view.0 && r.view.1 == view.1);
+        assert!((r.from - r.view.0).abs() <= S / 60 && r.to == to);
+        assert!((0..400).any(|n| !r.glide(clock(n))));
+        assert_eq!((r.from, r.view.0), (0, 0));
+        // つかんだまま戻して、拡大できる
+        r.pull_to(300.0);
+        let at = r.from;
+        r.zoom(0.0, FILM.w, 0.5);
+        settle(&mut s);
+        let r = reel(&mut s);
+        assert!((r.place(at) * FILM.w - 300.0).abs() < 2.0);
+        r.release();
+        assert!((r.from - at).abs() <= S / 60 && r.pull.is_none());
+    }
+
+    #[test]
+    fn marking_here_never_makes_an_empty_range() {
+        let mut s = state();
+        let r = reel(&mut s);
+        r.seek(20 * S + S / 200);
+        r.end_here();
+        assert_eq!((r.from, r.to), (0, r.media.frame_at(20 * S + S / 200).unwrap().1));
+        r.seek(50 * S + S / 200);
+        r.start_here();
+        assert_eq!((r.from, r.to), (r.media.frame_at(50 * S + S / 200).unwrap().0, r.span().1));
+        r.to_end();
+        assert!(r.now() < r.to && r.to - r.now() < S / 60);
+        r.play();
+        assert!((r.now() - r.from).abs() < S / 60);
+        r.skip(-10 * S);
+        assert!((r.now() - 40 * S).abs() < S / 60 && r.player.is_playing());
+    }
+
+    #[test]
+    fn menus_cover_everything_behind_them() {
+        let mut s = state();
+        s.config.copy_mb = 1;
+        // 1コマ100バイトなので、上限に収まる
+        assert!(hits(&mut s).iter().all(|h| h.key != "copy more"));
+        let mut m = (*reel(&mut s).media).clone();
+        m.video.samples.iter_mut().for_each(|s| s.size = 5000);
+        reel(&mut s).media = std::sync::Arc::new(m);
+        press(&mut s, "copy more");
+        assert_eq!(s.menu, Some(Menu::Copy));
+        let keys: Vec<_> = hits(&mut s).into_iter().map(|h| h.key).collect();
+        // 30秒は1MBに収めようがない
+        assert_eq!(keys, ["off", "menu copy"]);
+        press(&mut s, "off");
+        assert_eq!(s.menu, None);
+        s.config.copy_mb = 20;
+        let bytes = reel(&mut s).weight();
+        assert!(!s.is_big(bytes));
     }
 
     #[test]
@@ -1013,7 +1372,7 @@ mod tests {
         press(&mut s, "tabs 2");
         assert_eq!(s.page, Page::Settings);
         // 送って隠れた行は触れない
-        find(&mut s, "list").wheel.unwrap()(&mut s, Wheel { x: 0.0, dx: 0.0, dy: -400.0, ctrl: false });
+        find(&mut s, "list").wheel.unwrap()(&mut s, Wheel { x: 0.0, dx: 0.0, dy: -400.0 });
         let mut n = 0;
         while s.settings.step(f64::from(n) / 60.0) {
             n += 1;

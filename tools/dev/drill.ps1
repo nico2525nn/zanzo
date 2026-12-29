@@ -12,7 +12,9 @@ function Load($n,$s){ if($u.HasExited){ "${n}: 終わっている ($($u.ExitCode
 Start-Sleep 1; Load '再生中' 2; Load '再生中' 2; Load '再生中' 2; Start-Sleep 3; Load '止めた後' 2
 if(!$u.WaitForExit(15000)){ '不合格 終わらない'; $u.Kill() } elseif($u.ExitCode){ "不合格がある（終了値 $($u.ExitCode)）" }
 Get-Content "$o\drill.txt" -Encoding UTF8 -EA 0
-foreach($s in 'edit','library','settings','clip','note'){ Start-Process "$d\snap.exe" -ArgumentList "--snap $o\$s.bmp --scene $s --scale 1.5" -Wait }
+# でたらめな操作で変わった設定を戻す
+"language = `"ja`"`nkeep_minutes = 15`nlast_seconds = 40" | Set-Content "$d\drill\config.toml"; Remove-Item "$d\drill\ranges.txt" -EA 0
+foreach($s in 'edit','library','settings','clip','note','facts','menu','tiles'){ Start-Process "$d\snap.exe" -ArgumentList "--snap $o\$s.bmp --scene $s --scale 1.5" -Wait }
 Get-ChildItem "$d\drill\*.log","$o\*.txt.txt","$o\*.bmp.txt" -EA 0 | %{ "== $($_.Name)"; Get-Content $_ -Encoding UTF8 }
 } *>&1 | Out-File "$o\log.txt" -Encoding utf8
 Remove-Item "$d\drill" -Recurse -Force

@@ -160,6 +160,7 @@ pub fn save(path: &Path, format: &Format, sources: &[Source], samples: &[(Kind, 
             b.resize(s.size as usize, 0);
             sources[s.source as usize].read_exact_at(s.offset, &mut b)?;
             f.write_all(&b)?;
+            crate::progress::wrote(b.len())?;
         }
         f.write_all(&end)?;
         f.into_inner().map_err(std::io::IntoInnerError::into_error)?.sync_all()

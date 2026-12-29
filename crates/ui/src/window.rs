@@ -50,12 +50,13 @@ pub fn wake() {
 enum Happened {
     Moved(f32, f32),
     Left,
-    Down(f32, f32),
-    Up(f32, f32),
+    /// 右ボタンなら真。
+    Down(f32, f32, bool),
+    Up(f32, f32, bool),
     /// 押している途中で、他の窓に移った。
     Dropped,
     /// 位置と、横・縦に回した量。
-    Turned(f32, f32, f32, f32, bool),
+    Turned(f32, f32, f32, f32),
     Pressed(Press),
     /// 名前の入力を終えた。
     Named,
@@ -128,15 +129,18 @@ unsafe extern "system" fn procedure(hwnd: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             }
             WM_MOUSELEAVE => tell(Happened::Left),
             // 素早く2回押したときも、2回目を普通に受け取る（この窓は、2回押しを別扱いにしていない）
-            WM_LBUTTONDOWN => {
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
                 SetCapture(hwnd);
                 let (x, y) = spot(l);
-                tell(Happened::Down(x, y));
+                tell(Happened::Down(x, y, m == WM_RBUTTONDOWN));
             }
-            WM_LBUTTONUP => {
+            WM_LBUTTONUP | WM_RBUTTONUP => {
                 let (x, y) = spot(l);
-                tell(Happened::Up(x, y));
-                ReleaseCapture().ok();
+                tell(Happened::Up(x, y, m == WM_RBUTTONUP));
+                // もう片方のボタンを押している間は、つかんだまま
+                if w.0 & 3 == 0 {
+                    ReleaseCapture().ok();
+                }
             }
             WM_CAPTURECHANGED => tell(Happened::Dropped),
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
@@ -144,7 +148,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 let _ = ScreenToClient(hwnd, &mut p);
                 let by = f32::from((w.0 >> 16) as u16 as i16) / 120.0 * 40.0;
                 let (dx, dy) = if m == WM_MOUSEHWHEEL { (-by, 0.0) } else if w.0 & 4 != 0 { (by, 0.0) } else { (0.0, by) };
-                tell(Happened::Turned(p.x as f32, p.y as f32, dx, dy, w.0 & 8 != 0));
+                tell(Happened::Turned(p.x as f32, p.y as f32, dx, dy));
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 if w.0 == usize::from(VK_F4.0) && held(VK_MENU) {
@@ -269,6 +273,7 @@ pub fn create() -> Result<HWND> {
 /// 押している途中のもの。
 struct Held {
     hit: Hit,
+    right: bool,
     /// まだ同じものの上にいる。
     over: bool,
 }
@@ -362,8 +367,13 @@ impl Screen {
     }
 
     fn drag(s: &mut State, h: &Held, phase: Phase, x: f32, y: f32) {
-        if let Does::Drag(f) = &h.hit.does {
-            f(s, Drag { phase, x: x - h.hit.at.x, y: y - h.hit.at.y, w: h.hit.at.w });
+        let f = match &h.hit.does {
+            _ if h.right => h.hit.right.as_ref(),
+            Does::Drag(f) => Some(f),
+            _ => None,
+        };
+        if let Some(f) = f {
+            f(s, Drag { phase, x: x - h.hit.at.x, y: y - h.hit.at.y });
         }
     }
 
@@ -379,25 +389,29 @@ impl Screen {
                 }
             }
             Happened::Left => self.mouse = None,
-            Happened::Down(x, y) => {
+            Happened::Down(x, y, right) => {
+                // 片方を押している間は、もう片方を受け取らない
+                if self.held.is_some() {
+                    return;
+                }
                 let (x, y) = (x / k, y / k);
                 (self.mouse, self.focus) = (Some((x, y)), None);
                 self.hovered = f64::INFINITY;
-                let Some(hit) = self.hit(x, y).filter(|h| !matches!(h.does, Does::Nothing)).cloned() else { return };
-                if self.is_accident(&hit, x, y) {
+                let Some(hit) = self.hit(x, y).filter(|h| if right { h.right.is_some() } else { !matches!(h.does, Does::Nothing) }).cloned() else { return };
+                if !right && self.is_accident(&hit, x, y) {
                     return;
                 }
                 self.clicked = Some((self.clock(), x, y, hit.key.clone()));
-                self.held = Some(Held { hit, over: true });
+                self.held = Some(Held { hit, right, over: true });
                 if let Some(h) = &self.held {
                     Self::drag(s, h, Phase::Down, x, y);
                 }
             }
-            Happened::Up(x, y) => {
-                let Some(h) = self.held.take() else { return };
+            Happened::Up(x, y, right) => {
+                let Some(h) = self.held.take_if(|h| h.right == right) else { return };
                 let (x, y) = (x / k, y / k);
                 match &h.hit.does {
-                    Does::Press(f) if h.hit.at.has(x, y) => f(s),
+                    Does::Press(f) if !h.right && h.hit.at.has(x, y) => f(s),
                     _ => Self::drag(s, &h, Phase::Up, x, y),
                 }
             }
@@ -407,11 +421,13 @@ impl Screen {
                     Self::drag(s, &h, Phase::Up, x, y);
                 }
             }
-            Happened::Turned(x, y, dx, dy, ctrl) => {
+            Happened::Turned(x, y, dx, dy) => {
                 let (x, y) = (x / k, y / k);
-                let found = self.hits.iter().rev().find(|h| h.wheel.is_some() && h.at.has(x, y));
+                // 帯をつかんでいる間は、外に出ていても帯を回す
+                let pulling = s.reel.as_ref().is_some_and(|r| r.pull.is_some());
+                let found = self.hits.iter().rev().find(|h| h.wheel.is_some() && if pulling { h.key == "strip" } else { h.at.has(x, y) });
                 if let Some((f, at)) = found.and_then(|h| Some((h.wheel.clone()?, h.at))) {
-                    f(s, Wheel { x: x - at.x, dx, dy, ctrl });
+                    f(s, Wheel { x: x - at.x, dx, dy });
                 }
             }
             Happened::Pressed(p) => self.press(s, p),
@@ -537,7 +553,7 @@ impl Screen {
         let mut ui = Ui::new(&self.fonts, &mut self.motion, clock);
         ui.hover = self.hover.as_deref();
         ui.focus = self.focus.as_deref();
-        ui.pressed = self.held.as_ref().filter(|h| h.over || matches!(h.hit.does, Does::Drag(_))).map(|h| &*h.hit.key);
+        ui.pressed = self.held.as_ref().filter(|h| !h.right && (h.over || matches!(h.hit.does, Does::Drag(_)))).map(|h| &*h.hit.key);
         let tip = self.held.is_none() && clock - self.hovered >= PATIENCE;
         scene(s, &mut ui, tip);
         self.hits = ui.hits;
@@ -548,7 +564,7 @@ impl Screen {
     /// 名前の入力欄を、状態に合わせて出し入れする。
     fn sync_field(&mut self, s: &mut State) {
         match (&s.naming, &self.field) {
-            (Some(name), None) => match Field::open(self.hwnd, self.scale(), name) {
+            (Some(c), None) => match Field::open(self.hwnd, self.scale(), &c.info.name) {
                 Ok(f) => self.field = Some(f),
                 Err(e) => {
                     zanzo_pc::log("ui", &format!("name field: {e:#}"));

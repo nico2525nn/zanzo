@@ -4,7 +4,7 @@
 //! 切り出しと書き出しは1通りで済む。
 
 use crate::lang::tr;
-use crate::Ticks;
+use crate::{SECOND, Ticks};
 use anyhow::{Result, ensure};
 use std::fs::File;
 use std::io;
@@ -131,6 +131,24 @@ pub struct Media {
 impl Media {
     pub fn duration(&self) -> Ticks {
         self.end - self.start
+    }
+
+    /// `t` に見えているコマの、始まりと終わり。
+    pub fn frame_at(&self, t: Ticks) -> Option<(Ticks, Ticks)> {
+        let s = self.video.samples.iter().filter(|s| s.pts <= t).max_by_key(|s| s.pts)?;
+        Some((s.pts, s.end().min(self.end)))
+    }
+    /// 一番近い、コマの境目。絵が止まっている所には境目がないので、`t` のまま。
+    pub fn cut_near(&self, t: Ticks) -> Ticks {
+        match self.frame_at(t) {
+            Some((a, b)) if b - a <= SECOND / 15 && t < b => if t - a < b - t { a } else { b },
+            _ => t,
+        }
+    }
+    /// `[from, to)` にあるデータの、おおよその大きさ。`both` なら、声の入った音と入っていない音の両方を数える。
+    pub fn weight(&self, from: Ticks, to: Ticks, both: bool) -> u64 {
+        let tracks = [Some(&self.video), self.audio.as_ref(), self.voiced.as_ref().filter(|_| both)];
+        tracks.into_iter().flatten().flat_map(|t| &t.samples).filter(|s| (from..to).contains(&s.pts)).map(|s| u64::from(s.size)).sum()
     }
 
     /// `[from, to)` だけを残す。映像は直前のキーフレームから持ち、余りは再生時に飛ばす。

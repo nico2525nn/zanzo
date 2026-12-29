@@ -5,6 +5,7 @@
 use crate::encode::{AudioEncoder, CHANNELS, Rate, RATE, Step, VideoEncoder, start_media};
 use crate::gpu::{Converter, Gpu};
 use anyhow::{Context, Result, ensure};
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
@@ -41,23 +42,29 @@ pub fn run(a: &[String]) -> Result<()> {
 fn fit_in(from: &Path, to: &str, source: &Media, (skip, length): (Ticks, Ticks), limit: u64, (fps, sound): (u32, u32), codec: Codec) -> Result<()> {
     // HEVC は頼んだ平均より3〜6%ほど多く出る（実測）。最初から見込んでおくと、作り直さずに済む
     let mut tight = if codec == Codec::Hevc { 0.94 } else { 1.0 };
-    for _ in 0..4 {
+    for turn in 0..4 {
         let p = plan(length, limit, (source.height, fps), sound, codec == Codec::Hevc, tight);
-        let m = encode(from, source, (skip, length), p, codec)?;
+        let m = encode(from, source, (skip, length), p, codec, |t| {
+            // 1回で収まらないこともある。その分を残しておき、進み具合が戻ったり、止まって見えたりしないようにする
+            let past = 1.0 - 0.3_f64.powi(turn);
+            let part = past + (1.0 - past) * 0.7 * t as f64 / length as f64;
+            // 読む相手がいなくても続ける
+            writeln!(std::io::stdout(), "{}", (part * length as f64) as Ticks).ok();
+        })?;
         let size = mp4::written_size(&m)?;
         crate::log(&format!("shrink: {codec:?} {p:?} -> {:.2} of {:.2} MB", size as f64 / 1e6, limit as f64 / 1e6));
         if size <= limit {
             let mut w = std::io::BufWriter::new(std::fs::File::create(to)?);
             mp4::write(&m, &mut w)?;
-            return Ok(std::io::Write::flush(&mut w)?);
+            return Ok(w.flush()?);
         }
-        // 平均の指定は目安なので、はみ出すことがある。はみ出した分だけ締めてやり直す
-        tight *= limit as f64 / size as f64 * 0.97;
+        // 平均の指定は目安なので、はみ出すことがある。細かい絵では、1割下げても5%ほどしか減らない（実測）。倍に締めて、次で収める
+        tight *= (limit as f64 / size as f64).powi(2) * 0.985;
     }
     anyhow::bail!("could not reach the size limit")
 }
 
-fn encode(from: &Path, source: &Media, (skip, length): (Ticks, Ticks), p: Plan, codec: Codec) -> Result<Media> {
+fn encode(from: &Path, source: &Media, (skip, length): (Ticks, Ticks), p: Plan, codec: Codec, mut tell: impl FnMut(Ticks)) -> Result<Media> {
     // ゲームの邪魔をしない
     let gpu = Gpu::with(-2)?;
     let size = fit(source.width, source.height, p.height);
@@ -70,6 +77,7 @@ fn encode(from: &Path, source: &Media, (skip, length): (Ticks, Ticks), p: Plan, 
     let (mut due, mut ended) = (0, false);
     // 始点より前の最後のコマと、次に渡すと決まっているコマ
     let (mut before, mut waiting) = (None, None);
+    let mut told = 0;
     loop {
         match encoder.wait()? {
             Step::NeedInput if !ended => {
@@ -114,6 +122,10 @@ fn encode(from: &Path, source: &Media, (skip, length): (Ticks, Ticks), p: Plan, 
             Step::Output(o) => {
                 if let Some(e) = o.entry {
                     entry = e;
+                }
+                if o.pts - told > length / 100 {
+                    told = o.pts;
+                    tell(told);
                 }
                 samples.push(Sample { source: 0, offset: data.len() as u64, size: o.data.len() as u32, pts: o.pts, dts: o.pts, duration: every, key: o.key });
                 data.extend(o.data);

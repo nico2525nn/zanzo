@@ -9,6 +9,7 @@ use std::time::Duration;
 use zanzo_core::clip::Clip;
 use zanzo_core::config::{Action, Config};
 use zanzo_core::media::Media;
+use zanzo_core::progress::Progress;
 use zanzo_core::protocol::Status;
 use zanzo_core::steam::Tally;
 use zanzo_core::ring::Format;
@@ -18,12 +19,59 @@ use zanzo_core::{SECOND, Ticks, mp4, tf, to_secs};
 /// 帯をドラッグしているもの。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Grab {
-    /// 値は、つかんだ所と、動かす端との差。触れただけで端が飛ばないように引く。
-    From(Ticks),
-    To(Ticks),
-    /// 選択範囲ごと。
-    All(Ticks),
+    From,
+    To,
     Head,
+    /// 見えている範囲を横へ送る。
+    Pan,
+}
+
+/// 帯をつかんでいる間のこと。長さの単位は、帯の横幅 `width` と同じ。
+#[derive(Clone, Copy, Debug)]
+pub struct Pull {
+    pub grab: Grab,
+    /// つかんだ所と、動かす端との差。触れただけで端が飛ばないように引く。
+    off: f32,
+    x: f32,
+    began: f32,
+    width: f32,
+    /// 触れただけでなく、動かした。
+    moved: bool,
+    /// つかむ前に映っていたコマの、始まりと終わり。端が吸い付く。
+    pub ghost: (Ticks, Ticks),
+}
+
+/// 裏で書き出しているもの。
+pub struct Job {
+    pub progress: Arc<Progress>,
+    pub began: std::time::Instant,
+    /// 小さくしている。時間がかかる。
+    pub small: bool,
+}
+impl Job {
+    pub fn new(small: bool) -> Self {
+        Self { progress: Arc::default(), began: std::time::Instant::now(), small }
+    }
+}
+
+/// 開いているメニュー。
+#[derive(Clone, PartialEq, Debug)]
+pub enum Menu {
+    Copy,
+    Save,
+    /// 一覧のクリップと、押した場所。
+    Clip(String, [f32; 2]),
+}
+
+/// クリップの情報。ファイルを開かないと分からないものも含む。
+pub struct Facts {
+    pub clip: Clip,
+    pub size: u64,
+    pub spare: u64,
+    pub fps: f64,
+    pub voiced: bool,
+    /// 前後に広げられる長さ。
+    pub margin: (Ticks, Ticks),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,11 +109,15 @@ pub struct Reel {
     moved: f64,
     pub from: Ticks,
     pub to: Ticks,
-    /// 拡大して見せている範囲。
+    /// 帯に見えている範囲。
     pub view: (Ticks, Ticks),
+    /// なめらかに動かしている先。
+    goal: Option<(Ticks, Ticks)>,
+    /// 最後に動かした時刻。動いていなければ `None`。
+    gliding: Option<f64>,
     /// 動かしている途中の位置。
     pub scrub: Option<Ticks>,
-    pub grab: Option<Grab>,
+    pub pull: Option<Pull>,
     /// 再生を選択範囲の終わりで止める。
     pub bounded: bool,
     /// 利用者が範囲を変えた。
@@ -74,6 +126,8 @@ pub struct Reel {
     pub voice: bool,
     /// 最後に保存した内容。
     pub saved: Option<Saved>,
+    /// 直前を選ぶときの長さ。
+    last: Ticks,
 }
 
 /// リプレイから保存した範囲。
@@ -85,8 +139,14 @@ pub struct Saved {
 
 /// 帯に並べる小さな絵の、多くてもこれくらいという数。
 const TILES: Ticks = 10;
-/// これより狭くは拡大しない。
-const MIN_VIEW: Ticks = 4 * SECOND;
+/// これより狭くは拡大しない。60fps なら、1コマが15ほどの幅になる。
+const MIN_VIEW: Ticks = SECOND;
+/// 開いたときに見せる長さ。
+const FIRST_VIEW: Ticks = 120 * SECOND;
+/// コマの境目ちょうどを頼むと、丸めで隣のコマになることがある。その分だけ内側を頼む。
+const SLACK: Ticks = SECOND / 1000;
+/// 帯の端の、押し付けると見える範囲が広がる幅。
+const BRINK: f32 = 20.0;
 /// 選べる最短の長さ。
 pub const MIN_CUT: Ticks = SECOND / 5;
 
@@ -102,9 +162,9 @@ impl Reel {
         };
         let voice = voice && media.voiced.is_some();
         let player = play(&media, voice)?;
-        let mut r = Self { origin, sessions: Sessions::default(), media: Arc::new(media), format, marks, player, tiles: HashMap::new(), moved: f64::NAN, from, to, view: (0, 0), scrub: None, grab: None, bounded: false, touched: None, voice, saved: None };
+        let mut r = Self { origin, sessions: Sessions::default(), media: Arc::new(media), format, marks, player, tiles: HashMap::new(), moved: f64::NAN, from, to, view: (0, 0), goal: None, gliding: None, scrub: None, pull: None, bounded: false, touched: None, voice, saved: None, last };
         r.fit();
-        r.seek(r.from, true);
+        r.seek(r.from + SLACK);
         Ok(r)
     }
     /// 再生部品を作り直す。`voice` は、自分の声を入れるか。位置も、再生中かも、そのまま。
@@ -113,7 +173,7 @@ impl Reel {
         let player = play(&self.media, voice)?;
         player.set_muted(muted);
         (self.player, self.voice, self.scrub) = (player, voice, None);
-        self.seek(at, true);
+        self.seek(at);
         if playing {
             self.player.play();
         }
@@ -125,60 +185,241 @@ impl Reel {
     pub fn span(&self) -> (Ticks, Ticks) {
         (self.media.start, self.media.end)
     }
-    /// 選択範囲が見やすい大きさに拡大する。
+    /// 開いたときの見え方。選んだ範囲と、その周りを見せる。
     pub fn fit(&mut self) {
-        let len = (self.to - self.from) * 2;
-        let mid = (self.from + self.to) / 2;
-        // 全体と大差ないなら、中途半端に拡大しないで全部を見せる
-        let (s, e) = self.span();
-        let len = if len * 10 > (e - s) * 6 { e - s } else { len };
-        self.look(mid - len / 2, mid + len / 2);
+        let len = FIRST_VIEW.max((self.to - self.from) * 3 / 2);
+        let middle = (self.from + self.to) / 2;
+        self.show(self.within(middle - len / 2, len));
     }
-    fn look(&mut self, a: Ticks, b: Ticks) {
+    /// 録画からはみ出さない範囲にする。
+    fn within(&self, a: Ticks, len: Ticks) -> (Ticks, Ticks) {
         let (s, e) = self.span();
-        let len = (b - a).clamp(MIN_VIEW.min(e - s), e - s);
+        let len = len.clamp(MIN_VIEW.min(e - s), e - s);
         let a = a.clamp(s, e - len);
-        if (a, a + len) != self.view {
-            self.view = (a, a + len);
-            self.moved = f64::NAN;
+        (a, a + len)
+    }
+    /// すぐに見せる。
+    fn show(&mut self, view: (Ticks, Ticks)) {
+        self.goal = None;
+        if view != self.view {
+            (self.view, self.moved) = (view, f64::NAN);
         }
     }
-    pub fn zoom(&mut self, around: f32, by: f32) {
-        let len = (self.view.1 - self.view.0) as f64;
-        let at = self.view.0 as f64 + len * f64::from(around);
-        let new = len * f64::from(by);
-        let a = at - new * f64::from(around);
-        self.look(a as Ticks, (a + new) as Ticks);
+    /// なめらかに動かす。
+    fn look(&mut self, a: Ticks, len: Ticks) {
+        let to = self.within(a, len);
+        self.goal = (to != self.view).then_some(to);
     }
-    /// 表示している範囲を横へずらす。`by` は、表示している長さに対する割合。
+    /// 動き終わった後に見えている範囲。
+    pub fn aim(&self) -> (Ticks, Ticks) {
+        self.goal.unwrap_or(self.view)
+    }
+    pub fn shows_all(&self) -> bool {
+        self.aim() == self.span()
+    }
+    /// 全体と、選んだ範囲とを行き来する。
+    pub fn flip(&mut self) {
+        let (s, e) = self.span();
+        if self.shows_all() {
+            let len = (self.to - self.from) * 3 / 2;
+            self.look((self.from + self.to - len) / 2, len);
+        } else {
+            self.look(s, e - s);
+        }
+    }
+    /// 帯の `x` にある時刻を動かさずに、見える長さを `by` 倍にする。つまみや再生位置の近くなら、それを軸にする。
+    pub fn zoom(&mut self, x: f32, width: f32, by: f32) {
+        const NEAR: f32 = 14.0;
+        let place = |t: Ticks| self.place(t) * width;
+        let around = match self.pull.map(|p| p.grab) {
+            Some(Grab::From) => self.from,
+            Some(Grab::To) => self.to,
+            Some(Grab::Head) => self.now(),
+            _ => {
+                // つまみは範囲の外側に付いている
+                let near = [(self.now(), 0.0), (self.from, -NEAR / 2.0), (self.to, NEAR / 2.0)].map(|(t, side)| ((place(t) + side - x).abs(), t));
+                let near = near.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).filter(|n| n.0 < NEAR);
+                near.map_or_else(|| self.at(x / width), |n| n.1)
+            }
+        };
+        let at = f64::from(self.place(around));
+        let (a, b) = self.aim();
+        let (s, e) = self.span();
+        let len = (((b - a) as f64 * f64::from(by)) as Ticks).clamp(MIN_VIEW.min(e - s), e - s);
+        self.look(around - (len as f64 * at) as Ticks, len);
+    }
+    /// 見える範囲を横へずらす。`by` は、見えている長さに対する割合。
     pub fn pan(&mut self, by: f32) {
-        let d = ((self.view.1 - self.view.0) as f64 * f64::from(by)) as Ticks;
-        self.look(self.view.0 + d, self.view.1 + d);
+        let (a, b) = self.aim();
+        self.look(a + ((b - a) as f64 * f64::from(by)) as Ticks, b - a);
     }
-    /// 全体の帯で選んだ所へ、拡大の窓を動かす。
-    pub fn go(&mut self, middle: Ticks) {
-        let half = (self.view.1 - self.view.0) / 2;
-        self.look(middle - half, middle + half);
+    /// `t` が見えていなければ、真ん中に出す。
+    fn reveal(&mut self, t: Ticks) {
+        let (a, b) = self.aim();
+        let edge = (b - a) / 50;
+        let (s, e) = self.span();
+        if t < a + edge && a > s || t > b - edge && b < e {
+            self.look(t - (b - a) / 2, b - a);
+        }
+    }
+    /// 見える範囲を、`clock` まで動かす。まだ動いているなら真。
+    pub fn glide(&mut self, clock: f64) -> bool {
+        // 動き始めは、前に動いてからの時間が長い。1回分だけ進める
+        let dt = self.gliding.map_or(1.0 / 60.0, |t| (clock - t).clamp(0.0, 0.05));
+        if self.player.is_playing() && self.goal.is_none() && self.pull.is_none() {
+            // 再生が端まで来たら、1画面ぶん送る
+            let ((a, b), now) = (self.view, self.now());
+            if b < self.span().1 && (b - (b - a) / 50..b + (b - a) / 2).contains(&now) {
+                self.look(now - (b - a) / 10, b - a);
+            }
+        }
+        if let Some((a, b)) = self.goal {
+            let q = 1.0 - (-dt * 22.0).exp();
+            let step = |v: Ticks, to: Ticks| v + ((to - v) as f64 * q) as Ticks;
+            let next = (step(self.view.0, a), step(self.view.1, b));
+            self.moved = f64::NAN;
+            if (next.0 - a).abs() + (next.1 - b).abs() < (b - a) / 1000 {
+                (self.view, self.goal) = ((a, b), None);
+            } else {
+                self.view = next;
+            }
+        }
+        let pushed = self.push(dt);
+        let moving = self.goal.is_some() || pushed;
+        self.gliding = moving.then_some(clock);
+        moving
+    }
+    /// つまみを端に押し付けている間、見える範囲をその向きへ広げる。強く押すほど速い。
+    fn push(&mut self, dt: f64) -> bool {
+        let Some(p) = self.pull.filter(|p| p.moved && p.grab != Grab::Pan) else { return false };
+        let ((a, b), (s, e)) = (self.view, self.span());
+        let (left, right) = (BRINK - p.x, p.x - (p.width - BRINK));
+        let (past, view) = if right > 0.0 && p.x > p.began && b < e {
+            (right, true)
+        } else if left > 0.0 && p.x < p.began && a > s {
+            (left, false)
+        } else {
+            return false;
+        };
+        let speed = 1.2 + f64::from((past / 50.0).min(1.0)) * 2.0;
+        let more = ((b - a) as f64 * ((dt * speed).exp() - 1.0)) as Ticks + 1;
+        self.show(if view { (a, (b + more).min(e)) } else { ((a - more).max(s), b) });
+        self.follow(false);
+        true
+    }
+    /// 帯の `x` をつかむ。
+    pub fn grab(&mut self, grab: Grab, x: f32, width: f32) {
+        // 動いている途中でも、見えている所をつかむ
+        self.goal = None;
+        let now = self.now();
+        let edge = match grab {
+            Grab::From => self.from,
+            Grab::To => self.to,
+            Grab::Head | Grab::Pan => self.at(x / width),
+        };
+        let ghost = self.media.frame_at(now).unwrap_or((now, now));
+        self.pull = Some(Pull { grab, off: x - self.place(edge) * width, x, began: x, width, moved: false, ghost });
+        if grab != Grab::Pan {
+            self.player.pause();
+            self.follow(false);
+        }
+    }
+    /// つかんだまま `x` へ。
+    pub fn pull_to(&mut self, x: f32) {
+        let Some(p) = &mut self.pull else { return };
+        let by = p.x - x;
+        p.x = x;
+        p.moved |= (x - p.began).abs() > 2.0;
+        if p.grab == Grab::Pan {
+            let (a, b) = self.view;
+            let by = ((b - a) as f64 * f64::from(by / p.width)) as Ticks;
+            return self.show(self.within(a + by, b - a));
+        }
+        self.goal = None;
+        self.follow(false);
+    }
+    /// 放す。
+    pub fn release(&mut self) {
+        if self.pull.is_some_and(|p| p.grab != Grab::Pan) {
+            self.follow(true);
+        }
+        self.pull = None;
+    }
+    /// つかんでいるものを、今の位置に合わせる。
+    fn follow(&mut self, done: bool) {
+        let Some(p) = self.pull else { return };
+        let near = |t: Ticks, far: f32| (t - self.at((p.x - p.off) / p.width)).abs() < ((self.view.1 - self.view.0) as f64 * f64::from(far / p.width)) as Ticks;
+        let t = self.at((p.x - p.off) / p.width);
+        if p.grab == Grab::Head {
+            let t = [self.from + SLACK, self.to - SLACK].into_iter().find(|e| near(*e, 5.0)).unwrap_or(t);
+            return self.seek_for(t, done);
+        }
+        if p.moved {
+            let ghost = if p.grab == Grab::From { p.ghost.0 } else { p.ghost.1 };
+            let snap = [ghost].into_iter().chain(self.marks.iter().copied()).find(|e| near(*e, 6.0));
+            let t = snap.unwrap_or_else(|| self.media.cut_near(t));
+            if p.grab == Grab::From { self.set_from(t) } else { self.set_to(t) }
+        }
+        // 始まりは最初のコマ、終わりは最後に残るコマを見せる
+        self.seek_for(if p.grab == Grab::From { self.from + SLACK } else { self.to - SLACK }, done);
+    }
+    /// 選んだ範囲の、おおよその大きさ。声の入った音は、どちらか片方だけを書き出す。
+    pub fn weight(&self) -> u64 {
+        self.media.weight(self.from, self.to, false)
     }
     /// 今映っている位置。
     pub fn now(&self) -> Ticks {
         self.scrub.unwrap_or_else(|| self.media.start + zanzo_core::secs(self.player.time()))
     }
-    pub fn seek(&mut self, t: Ticks, exact: bool) {
+    /// `t` へ移り、そこを帯に出す。
+    pub fn seek(&mut self, t: Ticks) {
+        self.seek_for(t, true);
+        self.reveal(self.now());
+    }
+    /// `done` でなければ、動かしている途中。粗く見ているときは、近くのキーフレームで済ませる。
+    fn seek_for(&mut self, t: Ticks, done: bool) {
         let (s, e) = self.span();
-        let t = t.clamp(s, (e - SECOND / 60).max(s));
+        let t = t.clamp(s, (e - SLACK).max(s));
         let at = to_secs(t - s);
-        if exact {
+        if done || self.view.1 - self.view.0 < 30 * SECOND {
             self.player.seek(at);
-            self.scrub = None;
         } else {
             self.player.seek_fast(at);
-            self.scrub = Some(t);
         }
-        // つかんでいる間に表示がずれると、同じマウスの位置が別の時刻になって走り続ける
-        if self.grab.is_none() && !(self.view.0..=self.view.1).contains(&t) {
-            self.go(t);
+        self.scrub = (!done).then_some(t);
+    }
+    /// 選んだ範囲の始まりへ。
+    pub fn to_start(&mut self) {
+        self.player.pause();
+        self.seek(self.from + SLACK);
+    }
+    /// 選んだ範囲の、最後のコマへ。
+    pub fn to_end(&mut self) {
+        self.player.pause();
+        self.seek(self.to - SLACK);
+    }
+    /// 再生していれば、続けたまま動く。
+    pub fn skip(&mut self, by: Ticks) {
+        self.seek(self.now() + by);
+        self.bounded = (self.from..self.to).contains(&self.now());
+    }
+    /// 今のコマから始める。終わりより後ろなら、終わりは録画の最後まで延ばす。
+    pub fn start_here(&mut self) {
+        let t = self.media.frame_at(self.now() + SLACK).map_or(self.now(), |f| f.0);
+        if t > self.to - MIN_CUT {
+            self.set_to(self.media.end);
         }
+        self.set_from(t);
+        self.bounded = true;
+    }
+    /// 今のコマまで残す。始まりより前なら、始まりは直前に選ぶ長さだけ戻す。
+    pub fn end_here(&mut self) {
+        let t = self.media.frame_at(self.now() + SLACK).map_or(self.now(), |f| f.1);
+        if t < self.from + MIN_CUT {
+            self.set_from(t - self.last);
+        }
+        self.set_to(t);
+        self.to_end();
     }
     pub fn set_from(&mut self, t: Ticks) {
         self.touched = Some(now());
@@ -189,13 +430,6 @@ impl Reel {
         self.touched = Some(now());
         self.to = t.clamp(self.media.start + MIN_CUT, self.media.end);
         self.from = self.from.min(self.to - MIN_CUT);
-    }
-    /// 選んだ範囲を、長さを変えずに動かす。
-    pub fn slide(&mut self, from: Ticks) {
-        self.touched = Some(now());
-        let len = self.to - self.from;
-        self.from = from.clamp(self.media.start, self.media.end - len);
-        self.to = self.from + len;
     }
     /// 帯の上の位置（0〜1）。
     pub fn place(&self, t: Ticks) -> f32 {
@@ -211,21 +445,21 @@ impl Reel {
         if now >= self.media.end - SECOND / 20 || (now - self.to).abs() < SECOND / 10 {
             return self.play_cut();
         }
-        self.bounded = (self.from..self.to - SECOND / 30).contains(&now);
+        self.bounded = (self.from - SLACK..self.to - SECOND / 30).contains(&now);
         self.player.play();
     }
     /// 再生が終わりに来ていたら、そこで止める。終わるまでの時間を返す。
     pub fn stop_at_end(&mut self) -> Duration {
         let (now, end) = (self.now(), if self.bounded { self.to } else { self.media.end });
-        if self.grab.is_none() && !self.player.is_seeking() && now >= end {
+        if self.pull.is_none() && !self.player.is_seeking() && now >= end - SLACK {
             self.player.pause();
-            self.seek(end, true);
+            self.seek(end - SLACK);
         }
         Duration::from_secs_f64(to_secs((end - now).max(0)) + 0.005)
     }
     /// 選択範囲を頭から再生する。
     pub fn play_cut(&mut self) {
-        self.seek(self.from, true);
+        self.seek(self.from + SLACK);
         self.bounded = true;
         self.player.play();
     }
@@ -235,7 +469,7 @@ impl Reel {
     /// 帯に並べる絵の間隔。切りのよい時刻にそろえるので、ずらしても拡大しても使い回せる。
     pub fn step(&self) -> Ticks {
         let len = self.view.1 - self.view.0;
-        [1, 2, 5, 10, 20, 60, 120].map(|s| s * SECOND).into_iter().find(|s| len / s <= TILES).unwrap_or(300 * SECOND)
+        [1, 2, 5, 10, 20, 50, 100, 200, 600, 1200].map(|s| s * SECOND / 10).into_iter().find(|s| len / s <= TILES).unwrap_or(300 * SECOND)
     }
     /// 今見えている範囲の絵の時刻。
     pub fn tile_times(&self) -> impl Iterator<Item = Ticks> + use<> {
@@ -243,8 +477,20 @@ impl Reel {
         let first = (a - s).div_euclid(step);
         (first..).map(move |n| s + n * step).take_while(move |t| *t < b.min(e))
     }
+    /// `t` から始まる1枚の絵。まだなければ、一番近い時刻のもの。拡大の途中で黒くしない。
     pub fn tile(&self, t: Ticks) -> Option<&Picture> {
-        self.tiles.get(&t)?.as_ref()
+        let t = self.tile_middle(t);
+        let near = || self.tiles.iter().filter_map(|(at, p)| Some(((at - t).abs(), p.as_ref()?))).min_by_key(|x| x.0).map(|x| x.1);
+        self.tiles.get(&t).and_then(Option::as_ref).or_else(near)
+    }
+    /// `t` から始まる1枚が、もう作ってあるか。
+    #[cfg(all(windows, feature = "snap"))]
+    pub fn has_tile(&self, t: Ticks) -> bool {
+        self.tiles.get(&self.tile_middle(t)).is_some_and(Option::is_some)
+    }
+    /// 1枚の真ん中の時刻。端のコマは暗転などが多い。
+    fn tile_middle(&self, t: Ticks) -> Ticks {
+        (t + self.step() / 2).min(self.media.end)
     }
     /// 足りない絵の時刻。動かしている間は、落ち着くまで待つ。待つなら残り秒数を返す。
     pub fn missing_tiles(&mut self, clock: f64) -> Result<Vec<Ticks>, f64> {
@@ -252,7 +498,7 @@ impl Reel {
         if self.tiles.is_empty() && !self.player.is_shown() && self.player.failed().is_none() {
             return Ok(Vec::new());
         }
-        let missing: Vec<Ticks> = self.tile_times().filter(|t| !self.tiles.contains_key(t)).collect();
+        let missing: Vec<Ticks> = self.tile_times().map(|t| self.tile_middle(t)).filter(|t| !self.tiles.contains_key(t)).collect();
         if missing.is_empty() {
             return Ok(missing);
         }
@@ -264,7 +510,7 @@ impl Reel {
             return Err(wait);
         }
         if self.tiles.len() + missing.len() > 60 {
-            let keep: Vec<Ticks> = self.tile_times().collect();
+            let keep: Vec<Ticks> = self.tile_times().map(|t| self.tile_middle(t)).collect();
             self.tiles.retain(|t, _| keep.contains(t));
         }
         self.tiles.extend(missing.iter().map(|t| (*t, None)));
@@ -292,7 +538,7 @@ impl Reel {
         };
         if let Some(t) = to {
             // ちょうど境目だと、丸めで前のコマになることがある
-            self.seek(t + slack, true);
+            self.seek(t + slack);
         }
     }
     /// 位置の線が1ピクセル動くのにかかる時間。これより細かく描き直しても見た目は変わらない。
@@ -302,9 +548,14 @@ impl Reel {
     }
     /// 録画は「今から何分何秒前」、クリップは始点からの時間で見せる。
     pub fn label(&self, t: Ticks, fraction: bool) -> String {
-        match self.origin {
-            Origin::Live => clock_text((t - self.media.end).min(0), fraction),
-            Origin::Saved(_) => clock_text(t - self.from, fraction),
+        clock_text(t - self.zero(), fraction)
+    }
+    /// 時刻を 0 と書く所。
+    pub fn zero(&self) -> Ticks {
+        match &self.origin {
+            Origin::Live => self.media.end,
+            // つまみを動かしている間に、目盛りがずれないように、保存してある始まりから数える
+            Origin::Saved(c) => c.from(),
         }
     }
     /// どの録画・クリップか。
@@ -442,16 +693,18 @@ pub struct State {
     /// 読んでいるのは、保存済みのクリップ。
     pub opening_clip: bool,
     /// 保存や切り直しの途中。ファイルを書き換えているので、その間は消したり、重ねて保存したりしない。
-    pub saving: bool,
+    pub saving: Option<Job>,
     /// コピーを作っている途中。保存や切り直しとは、互いに待たない。
-    pub copying: bool,
+    pub copying: Option<Job>,
+    pub menu: Option<Menu>,
+    pub facts: Option<Facts>,
     /// 選んだまま、まだ保存していない範囲。ページを移っても、閉じても、戻せば残っている。
     kept: HashMap<String, Kept>,
     pub import: Import,
-    /// 開いているクリップを消すか、確かめている。
-    pub confirming_delete: bool,
-    /// 名前を変えている途中なら、始めの名前。書いている途中の字は、入力欄が持つ。
-    pub naming: Option<String>,
+    /// 消してよいか、確かめているクリップ。
+    pub deleting: Option<Clip>,
+    /// 名前を変えているクリップ。書いている途中の字は、入力欄が持つ。
+    pub naming: Option<Clip>,
     /// どのキーの設定を待っているか。
     pub capturing: Option<Action>,
 
@@ -486,11 +739,13 @@ impl State {
             unread: None,
             loading: false,
             opening_clip: false,
-            saving: false,
-            copying: false,
+            saving: None,
+            copying: None,
+            menu: None,
+            facts: None,
             kept: recall().unwrap_or_default(),
             import: Import::default(),
-            confirming_delete: false,
+            deleting: None,
             naming: None,
             capturing: None,
             library: Scroll::default(),
@@ -518,6 +773,14 @@ impl State {
             None => Standing::Unknown,
         };
         Some((f, how))
+    }
+    /// コピーの上限（バイト）。0 なら、上限なし。
+    pub fn limit(&self) -> u64 {
+        u64::from(self.config.copy_mb) * 1_000_000
+    }
+    /// 上限を超えていて、縮めないと収まらないか。
+    pub fn is_big(&self, bytes: u64) -> bool {
+        self.limit() > 0 && bytes > self.limit()
     }
     /// 今の範囲を覚えておく。別のものを開く前に呼ぶ。
     pub fn stash(&mut self) {
@@ -550,7 +813,9 @@ impl State {
     /// ページを移る。途中の操作は取り消す。
     pub fn go(&mut self, page: Page) {
         self.page = page;
-        self.confirming_delete = false;
+        self.deleting = None;
+        self.menu = None;
+        self.facts = None;
         self.naming = None;
         self.capturing = None;
         crate::work::rehook();
@@ -611,7 +876,7 @@ impl State {
             // 開き直しただけでは、期限を延ばさない
             r.touched = Some(k.at);
             r.fit();
-            r.seek(r.from, true);
+            r.seek(r.from + SLACK);
         }
     }
     /// 映像や絵の読み込みを手放す。閉じている間はメモリも GPU も使わない。
@@ -625,7 +890,9 @@ impl State {
         self.covers = HashMap::new();
         self.library = Scroll::default();
         self.settings = Scroll::default();
-        self.confirming_delete = false;
+        self.deleting = None;
+        self.menu = None;
+        self.facts = None;
         self.naming = None;
         self.capturing = None;
         self.note = None;
@@ -663,11 +930,23 @@ fn day_text(ms: i64) -> String {
     tf!("{month} {d}, {y}", "{y}年{m}月{d}日")
 }
 
+/// 日付と時刻。
+pub fn when_text(ms: i64) -> String {
+    if ms <= 0 {
+        return day_text(ms);
+    }
+    let (_, _, _, s) = zanzo_core::civil(ms / 1000 + zanzo_pc::paths::utc_offset(ms));
+    format!("{} {:02}:{:02}", day_text(ms), s / 3600, s / 60 % 60)
+}
+
 pub fn clock_text(t: Ticks, fraction: bool) -> String {
     let neg = if t < 0 { "-" } else { "" };
-    let ms = (t.abs() + 5_000) / 10_000;
-    let (m, s) = (ms / 60_000, ms / 1000 % 60);
-    if fraction { format!("{neg}{m}:{s:02}.{}", ms / 100 % 10) } else { format!("{neg}{m}:{s:02}") }
+    if fraction {
+        let n = (t.abs() + 50_000) / 100_000;
+        return format!("{}{}:{:02}.{:02}", if n > 0 { neg } else { "" }, n / 6000, n / 100 % 60, n % 100);
+    }
+    let n = (t.abs() + SECOND / 2) / SECOND;
+    format!("{}{}:{:02}", if n > 0 { neg } else { "" }, n / 60, n % 60)
 }
 
 pub fn size_text(bytes: u64) -> String {

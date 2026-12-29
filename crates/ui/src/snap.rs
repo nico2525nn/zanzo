@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP};
 use zanzo_core::SECOND;
 
 pub fn asked() -> bool {
@@ -49,6 +49,20 @@ fn snap(out: &str, scene: &str, scale: f32, hover: Option<String>, scroll: Optio
         "clip" => {
             let c = zanzo_core::clip::list(&zanzo_pc::paths::shelf(&s.config)?)?.into_iter().next().context("no clips")?;
             work::open_clip(&mut s, c);
+        }
+        "facts" => {
+            let c = zanzo_core::clip::list(&zanzo_pc::paths::shelf(&s.config)?)?.into_iter().next().context("no clips")?;
+            work::open_clip(&mut s, c.clone());
+            work::facts(&mut s, c);
+        }
+        "menu" => {
+            work::live(&mut s);
+            s.menu = Some(crate::state::Menu::Copy);
+        }
+        "tiles" => {
+            work::library(&mut s);
+            let c = zanzo_core::clip::list(&zanzo_pc::paths::shelf(&s.config)?)?.into_iter().nth(1).context("no clips")?;
+            s.menu = Some(crate::state::Menu::Clip(c.id, [420.0, 220.0]));
         }
         "note" => {
             s.say("Copied, 18.2 MB. Paste it anywhere.", crate::state::Tone::Good);
@@ -222,10 +236,10 @@ impl Drill {
     fn mouse(&self, m: u32, x: f32, y: f32) {
         self.send(m, 0, self.spot(x, y));
     }
-    fn wheel(&self, x: f32, y: f32, up: bool, ctrl: bool) {
+    fn wheel(&self, x: f32, y: f32, up: bool) {
         let turn = if up { 120i16 } else { -120 };
         // 窓は画面の左上にあるので、画面での位置も同じになる
-        self.send(WM_MOUSEWHEEL, usize::from(turn as u16) << 16 | if ctrl { 8 } else { 0 }, self.spot(x, y));
+        self.send(WM_MOUSEWHEEL, usize::from(turn as u16) << 16, self.spot(x, y));
     }
     fn spot(&self, x: f32, y: f32) -> isize {
         ((y * self.scale) as isize) << 16 | (x * self.scale) as isize
@@ -244,7 +258,7 @@ impl Drill {
         let len = ask(|s| s.reel.as_ref().map_or(0, |r| r.media.duration()));
         let mut times: Vec<f64> = (0..20).map(|i| {
             let to = len / 1000 * (i * 613 % 1000);
-            ask(move |s| s.reel.iter_mut().for_each(|r| r.seek(r.media.start + to, true)));
+            ask(move |s| s.reel.iter_mut().for_each(|r| r.seek(r.media.start + to)));
             Self::wait(shown)
         }).collect();
         times.sort_by(f64::total_cmp);
@@ -271,7 +285,7 @@ impl Drill {
         rest(100);
         let still = ask(|s| s.reel.as_ref().is_some_and(|r| !r.player.is_playing()));
         self.check("一時停止", still, still);
-        ask(|s| s.reel.iter_mut().for_each(|r| r.seek(r.to - SECOND, true)));
+        ask(|s| s.reel.iter_mut().for_each(|r| r.seek(r.to - SECOND)));
         Self::wait(shown);
         self.key(VK_SPACE.0);
         rest(2500);
@@ -279,7 +293,7 @@ impl Drill {
         let off = ask(off);
         self.check("範囲の終わりで止まる", off.abs() < 0.03, format!("ずれ {off:.3} 秒"));
         // 録画の最後まで再生した後、位置を変えても、ひとりでに進まない
-        ask(|s| s.reel.iter_mut().for_each(|r| { r.seek(r.media.end - SECOND, true); r.bounded = false; r.player.play(); }));
+        ask(|s| s.reel.iter_mut().for_each(|r| { r.seek(r.media.end - SECOND); r.bounded = false; r.player.play(); }));
         rest(2000);
         self.key(VK_LEFT.0);
         rest(50);
@@ -291,33 +305,77 @@ impl Drill {
     }
 
     fn editing(&mut self) {
-        let (x, from) = ask(|s| s.reel.as_ref().map_or((0.0, 0), |r| (view::film(r).x + r.place(r.from) * view::film(r).w - 7.0, r.from)));
-        self.mouse(WM_LBUTTONDOWN, x, 630.0);
+        let (x, from) = ask(|s| s.reel.as_ref().map_or((0.0, 0), |r| (view::FILM.x + r.place(r.from) * view::FILM.w - 7.0, r.from)));
+        self.mouse(WM_LBUTTONDOWN, x, 640.0);
         (1..=30).for_each(|i| {
-            self.mouse(WM_MOUSEMOVE, x + i as f32 * 2.0, 630.0);
+            self.mouse(WM_MOUSEMOVE, x + i as f32 * 2.0, 640.0);
             rest(8);
         });
-        self.mouse(WM_LBUTTONUP, x + 60.0, 630.0);
+        self.mouse(WM_LBUTTONUP, x + 60.0, 640.0);
         rest(50);
         Self::wait(shown);
         let by = ask(move |s| s.reel.as_ref().map_or(0.0, |r| zanzo_core::to_secs(r.from - from)));
         self.check("つまみを引く", by > 1.0, format!("{by:.2} 秒"));
         let long = |s: &mut State| s.reel.as_ref().map_or(0, |r| r.view.1 - r.view.0);
         let before = ask(long);
-        self.wheel(400.0, 630.0, true, true);
+        self.wheel(400.0, 640.0, true);
         rest(100);
         let after = ask(long);
         self.check("ホイールで拡大", after < before, format!("{} → {} 秒", before / SECOND, after / SECOND));
+        // 一番細かくして、本当のコマが並ぶまで
+        for _ in 0..14 {
+            self.wheel(400.0, 640.0, true);
+        }
+        rest(600);
+        self.within("1秒まで拡大した絵", 1500.0, |s| s.reel.as_ref().is_some_and(|r| r.view.1 - r.view.0 == SECOND && r.tile_times().all(|t| r.has_tile(t))));
+        let kinds = ask(|s| {
+            let r = s.reel.as_ref()?;
+            let mut v: Vec<Vec<u8>> = r.tile_times().filter_map(|t| Some(r.tile(t)?.data.clone())).collect();
+            let all = v.len();
+            v.sort();
+            v.dedup();
+            Some((v.len(), all))
+        });
+        self.check("拡大すると、1枚ずつ違うコマ", kinds.is_some_and(|k| k.0 + 1 >= k.1 && k.1 >= 9), format!("{kinds:?}"));
+        for _ in 0..20 {
+            self.wheel(400.0, 640.0, false);
+        }
+        rest(500);
+        let all = ask(|s| s.reel.as_ref().is_some_and(|r| r.shows_all()));
+        self.check("全体まで戻る", all, all);
         self.key(VK_RETURN.0);
         rest(20);
-        self.within("保存", 1000.0, |s| !s.saving && s.reel.as_ref().is_some_and(|r| !r.changed()));
+        self.within("保存", 1000.0, |s| s.saving.is_none() && s.reel.as_ref().is_some_and(|r| !r.changed()));
     }
 
     fn clips(&mut self) {
+        // 本物の圧縮で、進み具合が出て、途中でやめられる
+        ask(|s| {
+            s.reel.iter_mut().for_each(|r| r.set_from(r.to - 90 * SECOND));
+            work::copy(s, true);
+        });
+        let seen = Self::wait(|s| s.copying.as_ref().is_none_or(|j| j.progress.part() > 0.2));
+        let part = ask(|s| s.copying.as_ref().map(|j| {
+            j.progress.stop();
+            j.progress.part()
+        }));
+        self.check("縮めている間の進み具合", part.is_some_and(|p| p < 0.9), format!("{seen:.0} ms で {part:?}"));
+        self.within("コピーの中止", 500.0, |s| s.copying.is_none());
+        ask(|s| {
+            s.reel.iter_mut().for_each(|r| r.set_from(r.to - 30 * SECOND));
+            work::copy(s, true);
+        });
+        let ms: f64 = (0..5).map(|_| Self::wait(|s| s.copying.is_none())).sum();
+        let words = ask(|s| s.note.as_ref().map(|n| n.text.clone()).unwrap_or_default());
+        self.check("30秒を縮めてコピー", words.contains("MB"), format!("{ms:.0} ms {words}"));
+        ask(|s| work::copy(s, false));
+        let ms: f64 = (0..5).map(|_| Self::wait(|s| s.copying.is_none())).sum();
+        let words = ask(|s| s.note.as_ref().map(|n| n.text.clone()).unwrap_or_default());
+        self.check("30秒をそのままコピー", words.contains("MB") && ms < 2000.0, format!("{ms:.0} ms {words}"));
         self.key(VK_2.0);
         self.within("一覧", 300.0, |s| !s.clips.is_empty());
         self.within("一覧の絵", 1000.0, |s| s.covers.values().any(Option::is_some));
-        self.wheel(400.0, 300.0, false, false);
+        self.wheel(400.0, 300.0, false);
         rest(500);
         let y = ask(|s| s.library.at);
         self.check("一覧を送る", y > 50.0, format!("{y:.0}"));
@@ -336,21 +394,21 @@ impl Drill {
             r.set_to(r.to - SECOND);
             Some(id)
         });
-        Self::wait(|s| !s.saving);
+        Self::wait(|s| s.saving.is_none());
         let kept = ask(move |s| s.reel.as_ref().is_some_and(|r| Some(r.player.id) == id && r.changed()));
         self.check("切り直しの間に動かした範囲が残る", kept, kept);
         // 素早く2回押しても、「消す」の確認は素通りしない
         let n = ask(|s| s.clips.len());
         for _ in 0..2 {
-            self.mouse(WM_LBUTTONDOWN, 890.0, 26.0);
-            self.mouse(WM_LBUTTONUP, 890.0, 26.0);
+            self.mouse(WM_LBUTTONDOWN, 886.0, 28.0);
+            self.mouse(WM_LBUTTONUP, 886.0, 28.0);
             rest(60);
         }
-        let asking = ask(|s| s.confirming_delete && s.saved().is_some());
+        let asking = ask(|s| s.deleting.is_some() && s.saved().is_some());
         self.check("消すのを2回押しても残る", asking, asking);
         rest(900);
-        self.mouse(WM_LBUTTONDOWN, 890.0, 26.0);
-        self.mouse(WM_LBUTTONUP, 890.0, 26.0);
+        self.mouse(WM_LBUTTONDOWN, 886.0, 28.0);
+        self.mouse(WM_LBUTTONUP, 886.0, 28.0);
         rest(20);
         Self::wait(|s| s.page == Page::Library && !s.listing && !s.clips.is_empty());
         let left = ask(|s| s.clips.len());
@@ -402,9 +460,9 @@ impl Drill {
         let mut worst = 0.0_f64;
         for n in 0..6000 {
             // 上下の端は、押せるものが集まっている
-            let y = match dice(3) { 0 => dice(52), 1 => 600 + dice(96), _ => dice(696) } as f32;
+            let y = match dice(3) { 0 => dice(52), 1 => 596 + dice(170), _ => dice(766) } as f32;
             let x = dice(960) as f32;
-            match dice(12) {
+            match dice(13) {
                 0..=2 => self.key(keys[dice(keys.len() as u64) as usize].0),
                 3..=5 => {
                     self.mouse(WM_LBUTTONDOWN, x, y);
@@ -412,7 +470,12 @@ impl Drill {
                 }
                 6 => self.mouse(WM_LBUTTONDOWN, x, y),
                 7 => self.mouse(WM_LBUTTONUP, x, y),
-                8 => self.wheel(x, y, dice(2) == 0, dice(2) == 0),
+                9 => {
+                    self.mouse(WM_RBUTTONDOWN, x, y);
+                    self.mouse(WM_MOUSEMOVE, x + 30.0, y);
+                    self.mouse(WM_RBUTTONUP, x + 30.0, y);
+                }
+                8 => self.wheel(x, y, dice(2) == 0),
                 _ => self.mouse(WM_MOUSEMOVE, x, y),
             }
             if n % 5 == 0 {
@@ -469,7 +532,7 @@ fn drill(out: &str, scale: f32) -> Result<()> {
         std::fs::write(&path, &d.log).ok();
         // 外から、メモリと CPU を測る間
         ask(|s| s.reel.iter_mut().for_each(|r| {
-            r.seek(r.media.start, true);
+            r.seek(r.media.start);
             r.play();
         }));
         rest(8000);

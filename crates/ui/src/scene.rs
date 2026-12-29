@@ -25,10 +25,10 @@ pub const fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
 }
 
 impl Rect {
-    pub fn right(&self) -> f32 {
+    pub const fn right(&self) -> f32 {
         self.x + self.w
     }
-    pub fn bottom(&self) -> f32 {
+    pub const fn bottom(&self) -> f32 {
         self.y + self.h
     }
     pub fn has(&self, x: f32, y: f32) -> bool {
@@ -38,7 +38,7 @@ impl Rect {
         self.w <= 0.0 || self.h <= 0.0
     }
     /// 各辺を内側へ動かす。負なら広げる。
-    pub fn inset(&self, x: f32, y: f32) -> Rect {
+    pub const fn inset(&self, x: f32, y: f32) -> Rect {
         rect(self.x + x, self.y + y, self.w - x * 2.0, self.h - y * 2.0)
     }
     pub fn cross(&self, o: &Rect) -> Rect {
@@ -186,7 +186,6 @@ pub struct Drag {
     pub phase: Phase,
     pub x: f32,
     pub y: f32,
-    pub w: f32,
 }
 
 pub struct Wheel {
@@ -194,7 +193,6 @@ pub struct Wheel {
     /// 上や左へ回すと正。1段で 40 ほど。
     pub dx: f32,
     pub dy: f32,
-    pub ctrl: bool,
 }
 
 type On<T> = Rc<dyn Fn(&mut State, T)>;
@@ -218,6 +216,8 @@ pub struct Hit {
     pub cursor: Cursor,
     pub does: Does,
     pub wheel: Option<On<Wheel>>,
+    /// 右ボタンを押したとき。
+    pub right: Option<On<Drag>>,
     /// 入り切りするものの、今の状態。
     pub on: Option<bool>,
 }
@@ -233,6 +233,10 @@ impl Hit {
     }
     pub fn wheel(&mut self, f: impl Fn(&mut State, Wheel) + 'static) -> &mut Self {
         self.wheel = Some(Rc::new(f));
+        self
+    }
+    pub fn right(&mut self, f: impl Fn(&mut State, Drag) + 'static) -> &mut Self {
+        self.right = Some(Rc::new(f));
         self
     }
     pub fn on(&mut self, on: bool) -> &mut Self {
@@ -358,7 +362,7 @@ impl<'a> Ui<'a> {
         let whole = at;
         let at = self.clip.map_or(at, |c| c.cross(&at));
         let cursor = if matches!(does, Does::Nothing) { Cursor::Arrow } else { Cursor::Hand };
-        self.hits.push(Hit { key: key.into(), at, whole, name: name.into(), help: None, cursor, does, wheel: None, on: None });
+        self.hits.push(Hit { key: key.into(), at, whole, name: name.into(), help: None, cursor, does, wheel: None, right: None, on: None });
         self.hits.last_mut().expect("just pushed")
     }
     pub fn press(&mut self, key: impl Into<String>, at: Rect, name: impl Into<String>, f: impl Fn(&mut State) + 'static) -> &mut Hit {

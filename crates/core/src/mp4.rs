@@ -419,6 +419,7 @@ pub fn write(m: &Media, out: &mut impl Write) -> Result<u64> {
         buf.resize(len as usize, 0);
         m.sources[s.source as usize].read_exact_at(s.offset, &mut buf).context(tr("Could not read the recording", "録画データを読めません"))?;
         out.write_all(&buf)?;
+        crate::progress::wrote(buf.len())?;
     }
     Ok(head.len() as u64 + body)
 }

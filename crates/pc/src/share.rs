@@ -6,7 +6,9 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 use zanzo_core::config::Config;
 use zanzo_core::lang::tr;
+use std::sync::Arc;
 use zanzo_core::media::Media;
+use zanzo_core::progress::{Progress, during};
 use zanzo_core::{Ticks, mp4, tf};
 
 /// コピーした動画の置き場所。貼り付けが終わるまで要るので、すぐには消さない。
@@ -25,27 +27,32 @@ fn tidy(dir: &Path) {
     }
 }
 
+/// この長さを、上限に収めても見られるか。これより粗くすると、見られたものではない。
+pub fn can_shrink(limit: u64, length: Ticks) -> bool {
+    limit as f64 * 8.0 / zanzo_core::to_secs(length) > 350_000.0
+}
+
 /// `[from, to)` を、上限に収まる1つの MP4 にする。`name` は拡張子なし。
-pub fn make(c: &Config, all: &Media, (from, to): (Ticks, Ticks), voice: bool, name: &str) -> Result<PathBuf> {
+pub fn make(c: &Config, all: &Media, (from, to): (Ticks, Ticks), voice: bool, name: &str, p: &Arc<Progress>) -> Result<PathBuf> {
     let dir = place()?;
     tidy(&dir);
     let shown = all.slice(from, to)?.pick(voice);
     let limit = u64::from(c.copy_mb) * 1_000_000;
-    let fits = limit == 0 || mp4::written_size(&shown)? <= limit;
-    // これより粗くすると、見られたものではない
-    let secs = zanzo_core::to_secs(shown.duration());
+    let size = mp4::written_size(&shown)?;
+    let fits = limit == 0 || size <= limit;
     let mb = c.copy_mb;
-    ensure!(fits || limit as f64 * 8.0 / secs > 350_000.0, "{}", tf!("Too long to fit in {mb} MB. Choose a shorter part.", "長すぎて {mb} MB に収まりません。もう少し短く選んでください。"));
+    ensure!(fits || can_shrink(limit, shown.duration()), "{}", tf!("Too long to fit in {mb} MB. Choose a shorter part.", "長すぎて {mb} MB に収まりません。もう少し短く選んでください。"));
     let out = reserve(&dir, &zanzo_core::clip::safe_name(name))?;
     let r = if fits {
-        write(&shown, &out)
+        p.expect(size);
+        during(p, || write(&shown, &out))
     } else {
         // 復号はキーフレームから始まる。その手前からの映像と音を渡し、どこから見せるかを伝える
         let key = shown.video.start().unwrap_or(shown.start).min(shown.start);
         let source = out.with_extension("part");
         let r = all.slice(key, shown.end).map(|m| m.pick(voice)).and_then(|raw| {
             write(&raw, &source)?;
-            shrink(&source, &out, shown.start - raw.start, shown.duration(), limit)
+            shrink(&source, &out, shown.start - raw.start, shown.duration(), limit, p)
         });
         std::fs::remove_file(&source).ok();
         r
@@ -76,7 +83,7 @@ fn reserve(dir: &Path, name: &str) -> Result<PathBuf> {
 }
 
 /// GPU での作り直しは、別のプロセスに頼む。録画中のプロセスを太らせず、失敗しても巻き込まない。
-fn shrink(from: &Path, to: &Path, skip: Ticks, length: Ticks, limit: u64) -> Result<()> {
+fn shrink(from: &Path, to: &Path, skip: Ticks, length: Ticks, limit: u64, p: &Arc<Progress>) -> Result<()> {
     let exe = std::env::current_exe()?.with_file_name("zanzo.exe");
     let mut cmd = Command::new(exe);
     cmd.arg("--shrink").arg(from).arg(to).args([skip.to_string(), length.to_string(), limit.to_string()]);
@@ -87,11 +94,22 @@ fn shrink(from: &Path, to: &Path, skip: Ticks, length: Ticks, limit: u64) -> Res
         cmd.creation_flags(0x0000_4000);
     }
     let failed = || tr("Could not make the clip smaller", "クリップを小さくできませんでした");
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().context(failed())?;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context(failed())?;
+    p.expect(length as u64);
+    // どこまで済んだかを、1行ずつ書いてくる
+    if let Some(out) = child.stdout.take() {
+        let p = p.clone();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for n in std::io::BufReader::new(out).lines().map_while(Result::ok).filter_map(|l| l.parse().ok()) {
+                p.reach(n);
+            }
+        });
+    }
     // GPU のドライバーが固まることがある。待ち続けない
     let until = std::time::Instant::now() + Duration::from_secs(60) + Duration::from_secs_f64(zanzo_core::to_secs(length));
     while child.try_wait()?.is_none() {
-        if std::time::Instant::now() > until {
+        if p.is_stopped() || std::time::Instant::now() > until {
             child.kill().ok();
             child.wait().ok();
             anyhow::bail!(failed());

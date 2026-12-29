@@ -4,30 +4,51 @@
 //! 普通に再生部品で位置を変えながら1枚ずつ取るより、ずっと速い。
 
 use crate::scene::Picture;
+use anyhow::Result;
 use zanzo_core::media::{Media, Sample, Track};
 use zanzo_core::{SECOND, Ticks, mp4};
 
 /// 1枚の長さ。
 const EACH: Ticks = SECOND / 2;
 
-/// `media` の `times` に一番近い、手前のキーフレームを、幅 `width` の絵にする。だめだったものは `None`。
+/// これより細かく並べるときは、キーフレームでなく、そのコマを出す。
+const FINE: Ticks = SECOND;
+
+/// `media` の `times`（早い順）の絵を、幅 `width` で作る。だめだったものは `None`。
 pub fn make(media: &Media, times: &[Ticks], width: u32) -> Vec<Option<Picture>> {
-    let samples = times.iter().enumerate().filter_map(|(i, t)| {
-        let pts = EACH * i as Ticks;
-        Some(Sample { pts, dts: pts, duration: EACH, ..media.video.samples[media.video.key_before(*t)?] })
-    });
-    let samples: Vec<_> = samples.collect();
-    let end = EACH * samples.len() as Ticks;
-    let video = Track { samples, entry: media.video.entry.clone(), timescale: media.video.timescale };
-    let short = Media { sources: media.sources.clone(), video, audio: None, voiced: None, width: media.width, height: media.height, start: 0, end };
-    let mut file = Vec::new();
     // 縦横比を保った偶数の大きさ
-    let height = (width * media.height / media.width.max(1)).max(2) & !1;
-    let r = mp4::write(&short, &mut file).and_then(|_| decode(file, times.len(), (width & !1, height)));
+    let size = (width & !1, (width * media.height / media.width.max(1)).max(2) & !1);
+    let fine = times.windows(2).any(|w| w[1] - w[0] < FINE);
+    let r = if fine { exact(media, times, size) } else { coarse(media, times, size) };
     r.unwrap_or_else(|e| {
         zanzo_pc::log("ui", &format!("stills: {e:#}"));
         vec![None; times.len()]
     })
+}
+
+/// 一番近い、手前のキーフレーム。
+fn coarse(media: &Media, times: &[Ticks], size: (u32, u32)) -> Result<Vec<Option<Picture>>> {
+    let key = |(i, t): (usize, &Ticks)| {
+        let pts = EACH * i as Ticks;
+        Some(Sample { pts, dts: pts, duration: EACH, ..media.video.samples[media.video.key_before(*t)?] })
+    };
+    let samples: Vec<_> = times.iter().enumerate().filter_map(key).collect();
+    let end = EACH * samples.len() as Ticks;
+    let video = Track { samples, entry: media.video.entry.clone(), timescale: media.video.timescale };
+    let short = Media { sources: media.sources.clone(), video, audio: None, voiced: None, width: media.width, height: media.height, start: 0, end };
+    let mut file = Vec::new();
+    mp4::write(&short, &mut file)?;
+    decode(file, &(0..times.len() as Ticks).map(|i| EACH * i).collect::<Vec<_>>(), size)
+}
+
+/// その時刻のコマ。手前のキーフレームから、順に復号する。
+fn exact(media: &Media, times: &[Ticks], size: (u32, u32)) -> Result<Vec<Option<Picture>>> {
+    let (Some(first), Some(last)) = (times.first(), times.last()) else { return Ok(Vec::new()) };
+    let key = media.video.key_before(*first).map_or(media.start, |i| media.video.samples[i].pts).max(media.start);
+    let part = Media { audio: None, voiced: None, ..media.slice(key, last + SECOND / 5)? };
+    let mut file = Vec::new();
+    mp4::write(&part, &mut file)?;
+    decode(file, &times.iter().map(|t| t - part.start).collect::<Vec<_>>(), size)
 }
 
 #[cfg(all(windows, not(feature = "fake")))]
@@ -35,16 +56,17 @@ use win::decode;
 
 #[cfg(all(windows, not(feature = "fake")))]
 mod win {
-    use super::EACH;
     use crate::gpu;
     use crate::scene::Picture;
     use anyhow::{Context, Result};
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::UI::Shell::SHCreateMemStream;
     use windows::core::Interface;
+    use zanzo_core::{SECOND, Ticks};
 
-    pub fn decode(file: Vec<u8>, count: usize, (w, h): (u32, u32)) -> Result<Vec<Option<Picture>>> {
-        let mut out = vec![None; count];
+    /// `times`（早い順）に見えているコマを取り出す。
+    pub fn decode(file: Vec<u8>, times: &[Ticks], (w, h): (u32, u32)) -> Result<Vec<Option<Picture>>> {
+        let mut out = Vec::with_capacity(times.len());
         let gpu = gpu::shared()?;
         unsafe {
             let stream = MFCreateMFByteStreamOnStream(&SHCreateMemStream(Some(&file)).context("out of memory")?)?;
@@ -62,16 +84,22 @@ mod win {
             t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
             t.SetUINT64(&MF_MT_FRAME_SIZE, u64::from(w) << 32 | u64::from(h))?;
             reader.SetCurrentMediaType(video, None, &t)?;
-            for _ in 0..count * 2 {
+            // 次のコマが来て初めて、前のコマがいつまで見えていたかが分かる
+            let mut before: Option<IMFSample> = None;
+            while out.len() < times.len() {
                 let (mut flags, mut time, mut sample) = (0, 0, None);
                 reader.ReadSample(video, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))?;
-                if let Some(s) = sample {
-                    let i = ((time + EACH / 2) / EACH) as usize;
-                    if let Some(slot) = out.get_mut(i) {
-                        *slot = Some(pixels(&s, w, h)?);
+                let ended = flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0;
+                if sample.is_some() || ended {
+                    let until = if ended { Ticks::MAX } else { time - SECOND / 1000 };
+                    let seen = times[out.len()..].iter().take_while(|t| **t < until).count();
+                    if seen > 0 {
+                        let p = before.as_ref().map(|s| pixels(s, w, h)).transpose()?;
+                        out.extend(std::iter::repeat_n(p, seen));
                     }
+                    before = sample;
                 }
-                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                if ended {
                     break;
                 }
             }
@@ -97,7 +125,7 @@ mod win {
 
 /// Windows の外では、色を変えた模様を返す。
 #[cfg(any(not(windows), feature = "fake"))]
-fn decode(_: Vec<u8>, count: usize, (w, h): (u32, u32)) -> anyhow::Result<Vec<Option<Picture>>> {
+fn decode(_: Vec<u8>, times: &[Ticks], (w, h): (u32, u32)) -> Result<Vec<Option<Picture>>> {
     let one = |n: usize| (0..w * h).flat_map(move |i| [(i % w * 160 / w) as u8, (i / w * 160 / h) as u8, (n * 37 % 160) as u8, 255]).collect();
-    Ok((0..count).map(|n| Some(Picture::new(w, h, one(n)))).collect())
+    Ok((0..times.len()).map(|n| Some(Picture::new(w, h, one(n)))).collect())
 }

@@ -43,22 +43,32 @@ fn poll(s: &mut State, clock: f64) -> f64 {
         r.player.tick();
         if r.player.is_playing() {
             let left = r.stop_at_end();
-            wait = wait.min(r.frame_time(view::film(r).w).min(left).as_secs_f64());
+            wait = wait.min(r.frame_time(view::FILM.w).min(left).as_secs_f64());
         }
+        if r.glide(clock) {
+            wait = 0.0;
+        }
+    }
+    if s.copying.is_some() || s.saving.is_some() {
+        wait = wait.min(0.1);
     }
     wait
 }
 
 fn on_key(s: &mut State, p: &Press) {
+    // 上に出ているものがあれば、それを閉じるだけ
+    if s.menu.take().is_some() | s.facts.take().is_some() {
+        return;
+    }
     if p.key == Key::Escape {
         // 長めに押したら閉じてしまう、ということがないようにする
-        if !p.again && !std::mem::take(&mut s.confirming_delete) {
+        if !p.again && s.deleting.take().is_none() {
             pc::close();
         }
         return;
     }
     // 「消しますか？」と聞いている間に、Enter で保存が動くようなことがないようにする
-    if s.confirming_delete {
+    if s.deleting.is_some() {
         return;
     }
     // 押しっぱなしで続けてよいのは、動かすキーだけ
@@ -68,7 +78,7 @@ fn on_key(s: &mut State, p: &Press) {
     }
     if (p.key, p.ctrl, p.alt) == (Key::Char('c'), true, false) {
         if s.page == Page::Edit {
-            work::copy(s);
+            work::copy(s, !p.shift);
         }
         return;
     }
@@ -100,10 +110,10 @@ fn on_key(s: &mut State, p: &Press) {
     let Some(r) = &mut s.reel else { return };
     let step = if p.shift { 5 * SECOND } else { SECOND };
     match p.key {
-        Key::Left => r.seek(r.now() - step, true),
-        Key::Right => r.seek(r.now() + step, true),
-        Key::Home => r.seek(r.from, true),
-        Key::End => r.seek(r.to, true),
+        Key::Left => r.skip(-step),
+        Key::Right => r.skip(step),
+        Key::Home => r.to_start(),
+        Key::End => r.to_end(),
         _ => {}
     }
 }
@@ -127,10 +137,10 @@ fn edit(s: &mut State, key: char) {
             s.say(if on { tr("Sound off (M)", "音を消しました（M で戻す）") } else { tr("Sound on", "音を出します") }, Tone::Good);
         }
         'v' => work::toggle_voice(s),
-        'i' => r.set_from(r.now()),
-        'o' => r.set_to(r.now()),
+        'i' => r.start_here(),
+        'o' => r.end_here(),
         ',' | '.' => r.nudge(key == '.'),
-        'f' => r.fit(),
+        'f' => r.flip(),
         _ => {}
     }
 }

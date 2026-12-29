@@ -1,7 +1,7 @@
 //! 画面を止めずに行う仕事。別スレッドで行い、結果を画面のスレッドで受け取る。
 
 use crate::{pc, stills};
-use crate::state::{Origin, Page, Reel, Saved, Sessions, State, Tone};
+use crate::state::{Facts, Job, Origin, Page, Reel, Saved, Sessions, State, Tone};
 use crate::keys::{Key, Press};
 use std::path::Path;
 use std::sync::Mutex;
@@ -10,6 +10,7 @@ use zanzo_core::clip::{self, Clip, New};
 use zanzo_core::config::{Action, Config};
 use zanzo_core::protocol::{Event, Request};
 use zanzo_core::lang::tr;
+use zanzo_core::progress::during;
 use zanzo_core::{SECOND, Ticks, ring, tf};
 use zanzo_pc::{games, link, paths, share};
 
@@ -158,7 +159,7 @@ pub fn save(s: &mut State, as_new: bool) {
     if !s.usable() {
         return;
     }
-    let Some(r) = s.reel.as_ref().filter(|_| !s.saving) else { return };
+    let Some(r) = s.reel.as_ref().filter(|_| s.saving.is_none()) else { return };
     let (origin, from, to, voice) = (r.origin.clone(), r.from, r.to, r.voice);
     let (media, format, marks, c) = (r.media.clone(), r.format.clone(), r.marks.clone(), s.config.clone());
     let recut = matches!(origin, Origin::Saved(_)) && !as_new;
@@ -166,7 +167,13 @@ pub fn save(s: &mut State, as_new: bool) {
     if !as_new && !r.changed() {
         return;
     }
-    s.saving = true;
+    let margin = seconds(c.margin_seconds);
+    let job = Job::new(false);
+    let progress = job.progress.clone();
+    // 切り直しでは、余白も全部書き直す
+    let (a, b) = if matches!(origin, Origin::Live) { (from - margin, to + margin) } else { r.span() };
+    progress.expect(media.weight(a, b, true));
+    s.saving = Some(job);
     let key = r.key();
     let range = s.take_range();
     let work = move || -> anyhow::Result<Clip> {
@@ -177,7 +184,6 @@ pub fn save(s: &mut State, as_new: bool) {
             }
             Origin::Saved(old) => old.save_as(&old.info.name, from, to, voice),
             Origin::Live => {
-                let margin = seconds(c.margin_seconds);
                 let m = media.slice(from - margin, to + margin)?;
                 let name = zanzo_pc::stamp(format.epoch_ms + to / 10_000);
                 let new = New { media: &m, format: &format, name, from, to, voice, marks: &marks, origin: None, note: None };
@@ -186,13 +192,13 @@ pub fn save(s: &mut State, as_new: bool) {
         }
     };
     // ゲームに戻った後で終わることもあるので、結果は音でも知らせる
-    let work = || {
-        let r = work();
+    let work = move || {
+        let r = during(&progress, work);
         link::ask(&Request::Report { ok: r.is_ok() }).ok();
         r
     };
     spawn(work, move |s, r| {
-        s.saving = false;
+        s.saving = None;
         match r {
             Ok(c) => {
                 s.say(tr("Saved", "保存しました"), Tone::Good);
@@ -226,59 +232,104 @@ pub fn save(s: &mut State, as_new: bool) {
     });
 }
 
-/// 選んでいる所を、保存しないでコピーする。
-pub fn copy(s: &mut State) {
+/// 選んでいる所を、保存しないでコピーする。`small` なら、上限に収まるように縮める。
+pub fn copy(s: &mut State, small: bool) {
     let Some(r) = s.reel.as_ref() else { return };
+    // 保存したままの範囲なら、そのファイルを渡せば済む
+    if let Origin::Saved(c) = &r.origin
+        && !r.changed()
+    {
+        let c = c.clone();
+        return copy_clip(s, c, small);
+    }
+    let small = small && s.is_big(r.weight());
     let (media, range, voice) = (r.media.clone(), (r.from, r.to), r.voice);
     let name = match &r.origin {
         Origin::Live => format!("{} {}", r.format.game, zanzo_pc::stamp(r.format.epoch_ms + r.to / 10_000)),
         Origin::Saved(c) => c.info.name.clone(),
     };
-    let c = s.config.clone();
-    copy_made(s, move || share::make(&c, &media, range, voice, &name));
+    let c = limited(s, small);
+    copy_made(s, small, move |p| share::make(&c, &media, range, voice, &name, p));
+}
+/// 縮めないなら、上限のない設定にする。
+fn limited(s: &State, small: bool) -> Config {
+    let mut c = s.config.clone();
+    if !small {
+        c.copy_mb = 0;
+    }
+    c
 }
 /// 保存してあるクリップをコピーする。
-pub fn copy_clip(s: &mut State, clip: Clip) {
-    let c = s.config.clone();
-    copy_made(s, move || {
+pub fn copy_clip(s: &mut State, clip: Clip, small: bool) {
+    let small = small && s.is_big(clip.info.shown_bytes());
+    let c = limited(s, small);
+    copy_made(s, small, move |p| {
         let (clip, media) = clip.open()?;
-        // 上限に収まっているなら、そのファイル自体を渡す
-        if c.copy_mb == 0 || clip.info.shown_bytes() <= u64::from(c.copy_mb) * 1_000_000 {
+        if !small {
             return Ok(clip.path());
         }
-        share::make(&c, &media, (clip.from(), clip.to()), clip.voice(), &clip.info.name)
+        share::make(&c, &media, (clip.from(), clip.to()), clip.voice(), &clip.info.name, p)
     });
 }
-fn copy_made(s: &mut State, make: impl FnOnce() -> anyhow::Result<std::path::PathBuf> + Send + 'static) {
-    if s.copying {
+fn copy_made(s: &mut State, small: bool, make: impl FnOnce(&std::sync::Arc<zanzo_core::progress::Progress>) -> anyhow::Result<std::path::PathBuf> + Send + 'static) {
+    if s.copying.is_some() {
         return s.say(tr("Still copying the last one. Press again when it is done.", "前のコピーがまだ終わっていません。終わったら、もう一度押してください。"), Tone::Bad);
     }
-    s.copying = true;
-    s.say(tr("Copying…", "コピーしています…"), Tone::Good);
+    let job = Job::new(small);
+    let progress = job.progress.clone();
+    s.copying = Some(job);
+    s.note = None;
     let work = move || {
-        let r = make().and_then(|p| {
+        let r = make(&progress).and_then(|p| {
+            // 最後の瞬間に中止を押しても、前にコピーしたものを消さない
+            anyhow::ensure!(!progress.is_stopped(), "stopped");
             pc::copy(&p)?;
             Ok(std::fs::metadata(p)?.len())
         });
+        if progress.is_stopped() && r.is_err() {
+            return None;
+        }
         // ゲームに戻った後で終わることもあるので、結果は音でも知らせる
         link::ask(&Request::Report { ok: r.is_ok() }).ok();
-        r
+        Some(r)
     };
     spawn(work, move |s, r| {
-        s.copying = false;
+        s.copying = None;
         match r {
-            Ok(size) => {
+            Some(Ok(size)) => {
                 let size = crate::state::size_text(size);
                 s.say(tf!("Copied, {size}. Paste it anywhere.", "コピーしました（{size}）。そのまま貼れます。"), Tone::Good);
             }
-            Err(e) => s.say(format!("{e:#}"), Tone::Bad),
+            Some(Err(e)) => s.say(format!("{e:#}"), Tone::Bad),
+            None => s.say(tr("Canceled", "中止しました"), Tone::Good),
         }
+    });
+}
+
+/// クリップの情報を調べて出す。
+pub fn facts(s: &mut State, clip: Clip) {
+    let turn = s.turn;
+    let work = move || {
+        let (clip, m) = clip.open()?;
+        let (size, spare) = clip.bytes();
+        // 絵が止まっていた所は間隔が長い。真ん中の値で決める
+        let mut gaps: Vec<Ticks> = m.video.samples.iter().map(|s| s.duration).filter(|d| *d > 0).collect();
+        gaps.sort_unstable();
+        let fps = SECOND as f64 / gaps.get(gaps.len() / 2).copied().unwrap_or(SECOND / 60) as f64;
+        let margin = ((clip.from() - m.start).max(0), (m.end - clip.to()).max(0));
+        Ok(Facts { size, spare, fps, voiced: m.voiced.is_some(), margin, clip })
+    };
+    spawn(work, move |s, r: anyhow::Result<Facts>| match r {
+        // 待っている間に閉じたら、もう出さない
+        Ok(f) if s.turn == turn => s.facts = Some(f),
+        Ok(_) => {}
+        Err(e) => s.say(format!("{e:#}"), Tone::Bad),
     });
 }
 
 /// 自分の声を入れる・抜く。
 pub fn toggle_voice(s: &mut State) {
-    let Some(r) = s.reel.as_mut().filter(|r| r.has_voice() && !s.saving) else { return };
+    let Some(r) = s.reel.as_mut().filter(|r| r.has_voice() && s.saving.is_none()) else { return };
     let only_voice = !r.changed();
     let voice = !r.voice;
     if let Err(e) = r.restart(voice) {
@@ -338,12 +389,11 @@ pub fn library(s: &mut State) {
 }
 
 pub fn delete(s: &mut State) {
-    s.confirming_delete = false;
+    let Some(c) = s.deleting.take() else { return };
     // 書き換えている途中で消すと、できあがったファイルがまた現れる
-    if s.saving {
+    if s.saving.is_some() {
         return s.say(tr("Still saving. Try again when it is done.", "保存しています。終わってから、もう一度押してください。"), Tone::Bad);
     }
-    let Some(c) = s.saved().cloned() else { return };
     let id = c.id.clone();
     spawn(move || pc::trash(&c.files()), move |s, r| match r {
         Ok(()) if s.saved().is_some_and(|c| c.id == id) => {
@@ -361,8 +411,7 @@ pub fn delete(s: &mut State) {
 }
 
 pub fn rename(s: &mut State, name: String) {
-    s.naming = None;
-    let Some(mut c) = s.saved().filter(|c| c.info.name != name).cloned() else { return };
+    let Some(mut c) = s.naming.take().filter(|c| c.info.name != name) else { return };
     spawn(move || c.rename(&name).map(|()| c), |s, r| match r {
         // 開いているファイルは、名前が変わってもそのまま読める。開き直さない
         Ok(c) => {
@@ -515,7 +564,7 @@ pub fn game_key(s: &mut State, e: &Press) -> bool {
     if s.page == Page::Edit && is(&s.config.keys.save_last) {
         save(s, false);
     } else if s.page == Page::Edit && is(&s.config.keys.copy_last) {
-        copy(s);
+        copy(s, true);
     } else {
         return false;
     }
