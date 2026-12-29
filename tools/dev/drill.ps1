@@ -15,6 +15,8 @@ Get-Content "$o\drill.txt" -Encoding UTF8 -EA 0
 # でたらめな操作で変わった設定を戻す
 "language = `"ja`"`nkeep_minutes = 15`nlast_seconds = 40" | Set-Content "$d\drill\config.toml"; Remove-Item "$d\drill\ranges.txt" -EA 0
 foreach($s in 'edit','library','settings','clip','note','facts','menu','tiles'){ Start-Process "$d\snap.exe" -ArgumentList "--snap $o\$s.bmp --scene $s --scale 1.5" -Wait }
+# 説明に載せる画像
+foreach($l in 'en','ja'){ "language = `"$l`"`nlast_seconds = 30" | Set-Content "$d\drill\config.toml"; Start-Process "$d\snap.exe" -ArgumentList "--snap $o\screen-$l.bmp --scene edit --scale 1.5" -Wait }
 Get-ChildItem "$d\drill\*.log","$o\*.txt.txt","$o\*.bmp.txt" -EA 0 | %{ "== $($_.Name)"; Get-Content $_ -Encoding UTF8 }
 } *>&1 | Out-File "$o\log.txt" -Encoding utf8
 Remove-Item "$d\drill" -Recurse -Force

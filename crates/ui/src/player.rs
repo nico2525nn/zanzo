@@ -178,6 +178,8 @@ mod win {
                 at.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &gpu.manager)?;
                 at.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_NV12.0 as u32)?;
                 let engine: IMFMediaEngineEx = factory()?.CreateInstance(0, &at)?.cast()?;
+                // 読み始めた後で決めると、出し先をもらえないまま、最初の絵を待ち続けることがある
+                engine.EnableWindowlessSwapchainMode(true)?;
                 engine.SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC)?;
                 let stream: IStream = Bytes { file, at: Mutex::new(0) }.into();
                 let stream = MFCreateMFByteStreamOnStream(&stream)?;

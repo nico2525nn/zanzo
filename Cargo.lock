@@ -320,7 +320,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "zanzo-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "zanzo-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "zanzo-pc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "zanzo-setup"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "ruzstd",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "zanzo-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "windows",

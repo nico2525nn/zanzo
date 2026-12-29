@@ -90,7 +90,8 @@ fn snap(out: &str, scene: &str, scale: f32, hover: Option<String>, scroll: Optio
         window::scene(&mut s, &mut ui, true);
         let made = (ui.items, ui.above, ui.video);
         work::covers(&mut s);
-        if clock > 1.0 && !work::active() || clock > 15.0 {
+        let ready = s.reel.as_ref().is_none_or(|r| r.player.is_shown());
+        if clock > 1.0 && ready && !work::active() || clock > 15.0 {
             break made;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -415,6 +416,23 @@ impl Drill {
         self.check("確かめてから消す", left + 1 == n, format!("{n} → {left} 本"));
     }
 
+    /// 読み込みの途中でページを行き来しても、映像が出る。出し先をもらえずに、黙って止まることがあった。
+    fn hopping(&mut self) {
+        let mut worst = 0.0_f64;
+        for n in 0..60 {
+            ask(work::live);
+            for k in [[VK_2, VK_1], [VK_HOME, VK_2], [VK_R, VK_2]][n % 3] {
+                self.key(k.0);
+                rest(n as u64 * 7 % 40);
+            }
+            if ask(|s| s.page != Page::Edit || s.reel.is_none()) {
+                ask(work::live);
+            }
+            worst = worst.max(Self::wait(shown));
+        }
+        self.check("ページを行き来しても映像が出る", worst < 1500.0, format!("60回、最悪 {worst:.0} ms"));
+    }
+
     fn memory(&mut self) {
         for _ in 0..5 {
             self.close();
@@ -515,6 +533,7 @@ fn drill(out: &str, scale: f32) -> Result<()> {
         d.playing();
         d.editing();
         d.clips();
+        d.hopping();
         ask(work::live);
         d.memory();
         d.monkey();

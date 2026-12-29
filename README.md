@@ -15,10 +15,10 @@ Named after 残像 (*zanzō*), the afterimage left behind by something fast. A r
 | Alt+= | Save the last 30 seconds (in a game) |
 | Alt+F12 | Open Zanzo, or go back to the game |
 
-In Zanzo: drag the light blue handles, press Enter to save, Esc to go back. `Space` plays, `I` / `O` set the start and end, `←` `→` move a second, `,` `.` move a frame, the wheel scrolls and Ctrl+wheel zooms.
+In Zanzo: drag the light blue handles, press Enter to save, Esc to go back. `Space` plays, `I` / `O` set the start and end, `←` `→` move a second, `,` `.` move a frame, the wheel zooms in on whatever is under the mouse, down to single frames, and Shift+wheel scrolls. Push a handle against the edge and the view widens.
 
 - **Records by itself**: Steam, Epic and Riot games are recorded as soon as you play. For any other game, open Zanzo in it once and choose Record. The tray icon turns light blue while recording.
-- **Copies at a size you can paste**: Ctrl+C or the copy button works without saving. If the clip is over the limit (20 MB at first, Discord's free limit), the GPU makes it smaller, as HEVC, which some older devices cannot play.
+- **Copies at a size you can paste**: Ctrl+C or the copy button works without saving, and shows its progress. If the clip is over the limit (20 MB at first, Discord's free limit), the GPU makes it smaller, as HEVC, which some older devices cannot play. Ctrl+Shift+C or the arrow beside the button copies it untouched, right away.
 - **Only the game's sound**, not your calls or music. You can change this in Settings.
 - **Your voice, kept apart**: turn on the microphone in Settings, then choose for each clip whether your voice is in it, even after saving. A file without your voice has none of it.
 - **Light.** About 0.6% of a Ryzen 5 3600, 80 MB of memory and a few percent of the GPU's video encoder while recording. The screen is a separate 1.5 MB program that opens in about 0.05 seconds and quits when you don't need it.
