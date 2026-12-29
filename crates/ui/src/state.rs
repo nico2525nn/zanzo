@@ -24,6 +24,8 @@ pub enum Grab {
     Head,
     /// 見えている範囲を横へ送る。
     Pan,
+    /// 端のボタンを押している。値は向き。
+    Slide(i8),
 }
 
 /// 帯をつかんでいる間のこと。長さの単位は、帯の横幅 `width` と同じ。
@@ -37,6 +39,8 @@ pub struct Pull {
     width: f32,
     /// 触れただけでなく、動かした。
     moved: bool,
+    /// 押し続けている秒数。
+    held: f64,
     /// つかむ前に映っていたコマの、始まりと終わり。端が吸い付く。
     pub ghost: (Ticks, Ticks),
 }
@@ -291,6 +295,16 @@ impl Reel {
     }
     /// つまみを端に押し付けている間、見える範囲をその向きへ広げる。強く押すほど速い。
     fn push(&mut self, dt: f64) -> bool {
+        if let Some(Pull { grab: Grab::Slide(way), held, .. }) = &mut self.pull {
+            *held += dt;
+            // 少し押し続けたら、離すまで流す
+            if *held > 0.35 {
+                let (a, b) = self.view;
+                let by = ((b - a) as f64 * dt * 1.2) as Ticks * Ticks::from(*way);
+                self.show(self.within(a + by, b - a));
+            }
+            return true;
+        }
         let Some(p) = self.pull.filter(|p| p.moved && p.grab != Grab::Pan) else { return false };
         let ((a, b), (s, e)) = (self.view, self.span());
         let (left, right) = (BRINK - p.x, p.x - (p.width - BRINK));
@@ -315,10 +329,13 @@ impl Reel {
         let edge = match grab {
             Grab::From => self.from,
             Grab::To => self.to,
-            Grab::Head | Grab::Pan => self.at(x / width),
+            _ => self.at(x / width),
         };
         let ghost = self.media.frame_at(now).unwrap_or((now, now));
-        self.pull = Some(Pull { grab, off: x - self.place(edge) * width, x, began: x, width, moved: false, ghost });
+        self.pull = Some(Pull { grab, off: x - self.place(edge) * width, x, began: x, width, moved: false, held: 0.0, ghost });
+        if let Grab::Slide(way) = grab {
+            return self.pan(0.5 * f32::from(way));
+        }
         if grab != Grab::Pan {
             self.player.pause();
             self.follow(false);
@@ -327,6 +344,9 @@ impl Reel {
     /// つかんだまま `x` へ。
     pub fn pull_to(&mut self, x: f32) {
         let Some(p) = &mut self.pull else { return };
+        if matches!(p.grab, Grab::Slide(_)) {
+            return;
+        }
         let by = p.x - x;
         p.x = x;
         p.moved |= (x - p.began).abs() > 2.0;
@@ -340,7 +360,7 @@ impl Reel {
     }
     /// 放す。
     pub fn release(&mut self) {
-        if self.pull.is_some_and(|p| p.grab != Grab::Pan) {
+        if self.pull.is_some_and(|p| !matches!(p.grab, Grab::Pan | Grab::Slide(_))) {
             self.follow(true);
         }
         self.pull = None;

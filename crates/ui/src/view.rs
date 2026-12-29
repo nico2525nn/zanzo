@@ -503,7 +503,7 @@ fn plain(ui: &mut Ui, key: &str, at: Rect, name: &str, help: &str, f: impl Fn(&m
     ui.press(key, at, name, f).help(help);
 }
 
-/// 音楽プレーヤーと同じ並び。始まりへ・戻る・再生・進む・終わりへ。
+/// 音楽プレーヤーと同じ並び。始まりへ・戻る・再生・進む・終わりへ。その外側に、切る所を決める印。
 fn transport(r: &Reel, ui: &mut Ui) {
     const WIDE: f32 = 64.0;
     const GAP: f32 = 12.0;
@@ -518,6 +518,13 @@ fn transport(r: &Reel, ui: &mut Ui) {
         let c = [at.x + TALL / 2.0, at.y + TALL / 2.0];
         ui.polygon(c, &[[-7.5 * side, -7.5], [4.5 * side, 0.0], [-7.5 * side, 7.5]], LABEL);
         ui.round(rect(c[0] + 6.5 * side - 1.25, c[1] - 7.5, 2.5, 15.0), 1.0, LABEL);
+    }
+    // 切る所の印。つまみと同じ色で、同じ端のことだと分かるように
+    for (n, key, name, help) in [(-3.0, "from here", tr("Start here", "今の位置を始まりにする"), tr("Start here (I)", "今の位置を始まりにする（I）")), (3.0, "to here", tr("End here", "今の位置を終わりにする"), tr("End here (O)", "今の位置を終わりにする（O）"))] {
+        let (at, side) = (at(n), if n > 0.0 { 1.0 } else { -1.0 });
+        plain(ui, key, at, name, help, move |s| s.reel.iter_mut().for_each(|r| if side > 0.0 { r.end_here() } else { r.start_here() }));
+        let c = [at.x + TALL / 2.0, at.y + TALL / 2.0];
+        ui.line(c, &[[-3.5 * side, -8.0], [3.0 * side, -8.0], [3.0 * side, 8.0], [-3.5 * side, 8.0]], 2.4, TINT);
     }
     for (n, key, name) in [(-1.0, "back", tr("Back 10 seconds", "10秒戻る")), (1.0, "ahead", tr("Forward 10 seconds", "10秒進む"))] {
         let (at, side) = (at(n), if n > 0.0 { 1.0 } else { -1.0 });
@@ -678,17 +685,16 @@ fn strip(r: &Reel, ui: &mut Ui) {
             ui.fill(rect(x(left), y, (right - left) * film.w, RAIL), TINT);
         }
     }
-    // 山形の印は、つまみを動かす向き
-    for (place, side, corners, d) in [(a, -KNOB, [8.0, 0.0, 0.0, 8.0], 1.8), (b, 0.0, [0.0, 8.0, 8.0, 0.0], -1.8)] {
-        let middle = at.y + at.h / 2.0;
-        if seen(&place) {
+    // コマの境目にそろえると、端からわずかにはみ出すことがある。その分は、端にあることにする
+    let shown = |place: f32| (-0.01..=1.01).contains(&place).then(|| place.clamp(0.0, 1.0));
+    let middle = at.y + at.h / 2.0;
+    let knobs = [(Grab::From, shown(a), -KNOB, 1.0), (Grab::To, shown(b), 0.0, -1.0)];
+    for (_, place, side, d) in knobs {
+        if let Some(place) = place {
             let k = rect(x(place) + side, at.y, KNOB, at.h);
-            ui.corners(k, corners, TINT);
-            ui.line([k.x + KNOB / 2.0, middle], &[[d, -6.0], [-d, 0.0], [d, 6.0]], 2.0, BLACK);
-        } else {
-            // 見えていないつまみが、どちらにあるか
-            let (c, d) = if place < 0.0 { (at.x + KNOB / 2.0, 2.0) } else { (at.right() - KNOB / 2.0, -2.0) };
-            ui.line([c, middle], &[[d, -5.0], [-d, 0.0], [d, 5.0]], 2.0, TINT);
+            ui.corners(k, if d > 0.0 { [8.0, 0.0, 0.0, 8.0] } else { [0.0, 8.0, 8.0, 0.0] }, TINT);
+            // 山形の印は、つまみを動かす向き
+            ui.line([k.x + KNOB / 2.0, middle], &[[1.8 * d, -6.0], [-1.8 * d, 0.0], [1.8 * d, 6.0]], 2.0, BLACK);
         }
     }
     let trimming = r.pull.filter(|p| matches!(p.grab, Grab::From | Grab::To));
@@ -714,21 +720,26 @@ fn strip(r: &Reel, ui: &mut Ui) {
         ui.text(card, words, BODY.digits(), Align::Center, LABEL);
         ui.raise(from);
     }
-    ui.drag("strip", at, tr("Timeline", "タイムライン"), |s, d| {
-        // つまみは範囲の外側に付いている。見えていない側を押したら、そこを出す
-        let grab = |r: &Reel| {
-            let x = d.x - KNOB;
-            if x < 0.0 && r.place(r.from) < 0.0 { Grab::From } else if x > FILM.w && r.place(r.to) > 1.0 { Grab::To } else { Grab::Head }
-        };
-        let far = s.reel.as_ref().map_or(Grab::Head, grab);
-        match (&mut s.reel, far) {
-            (Some(r), Grab::From) if d.phase == Phase::Down && r.pull.is_none() => r.to_start(),
-            (Some(r), Grab::To) if d.phase == Phase::Down && r.pull.is_none() => r.to_end(),
-            _ => pull(s, Grab::Head, &d, KNOB),
+    ui.drag("strip", at, tr("Timeline", "タイムライン"), |s, d| pull(s, Grab::Head, &d, KNOB)).wheel(turn).right(|s, d| pull(s, Grab::Pan, &d, KNOB));
+    // 両端は、横へ移るボタン。つまみがそこにあるときは、つまみに譲る
+    for (key, way, taken, name) in [("left", -1, knobs[0].1 == Some(0.0), tr("Earlier", "前へ移る")), ("right", 1, knobs[1].1 == Some(1.0), tr("Later", "後ろへ移る"))] {
+        if taken {
+            continue;
         }
-    }).wheel(turn).right(|s, d| pull(s, Grab::Pan, &d, KNOB));
-    for (key, name, place, side, grab) in [("from", tr("Start", "始まり"), a, -KNOB, Grab::From), ("to", tr("End", "終わり"), b, 0.0, Grab::To)] {
-        if seen(&place) {
+        let k = rect(if way < 0 { at.x } else { film.right() }, at.y, KNOB, at.h);
+        let (s, e) = r.span();
+        let more = if way < 0 { r.view.0 > s } else { r.view.1 < e };
+        let on = more && (ui.hover == Some(key) || ui.is_pressed(key));
+        ui.corners(k, if way < 0 { [10.0, 0.0, 0.0, 10.0] } else { [0.0, 10.0, 10.0, 0.0] }, if on { THUMB } else { CELL });
+        let d = -1.8 * f32::from(way);
+        ui.line([k.x + KNOB / 2.0, middle], &[[d, -5.0], [-d, 0.0], [d, 5.0]], 2.0, if more { LABEL } else { DIM });
+        // 細いので、パネルの余白まで受け取る
+        let wide = rect(if way < 0 { k.x - 14.0 } else { k.x }, k.y, k.w + 14.0, k.h);
+        ui.drag(key, wide, name, move |s, d| pull(s, Grab::Slide(way), &d, 0.0)).cursor(Cursor::Hand).wheel(turn);
+    }
+    for (grab, place, side, _) in knobs {
+        if let Some(place) = place {
+            let (key, name) = if grab == Grab::From { ("from", tr("Start", "始まり")) } else { ("to", tr("End", "終わり")) };
             let k = rect(x(place) + side, at.y, KNOB, at.h);
             // 外側だけを広く受け取る。内側は、押した所へ飛ぶほうが自然
             let k = if grab == Grab::From { rect(k.x - 6.0, k.y, k.w + 10.0, k.h) } else { rect(k.x - 4.0, k.y, k.w + 10.0, k.h) };
@@ -1312,6 +1323,30 @@ mod tests {
         assert!((r.place(at) * FILM.w - 300.0).abs() < 2.0);
         r.release();
         assert!((r.from - at).abs() <= S / 60 && r.pull.is_none());
+    }
+
+    #[test]
+    fn the_ends_move_the_view() {
+        let mut s = state();
+        for _ in 0..5 {
+            spin(&mut s, KNOB + FILM.w * 0.4, 40.0);
+        }
+        let view = reel(&mut s).view;
+        let (len, chosen) = (view.1 - view.0, (reel(&mut s).from, reel(&mut s).to));
+        // 1回押すと、見えている長さの半分だけ動く
+        pull(&mut s, "right", 20.0, 0.0);
+        settle(&mut s);
+        assert_eq!(reel(&mut s).view, (view.0 + len / 2, view.1 + len / 2));
+        pull(&mut s, "left", 5.0, 0.0);
+        settle(&mut s);
+        assert_eq!(reel(&mut s).view, view);
+        // 押し続けると、端まで流れる
+        let r = reel(&mut s);
+        r.grab(Grab::Slide(-1), 0.0, FILM.w);
+        assert!((0..600).all(|n| r.glide(f64::from(n) / 60.0)));
+        assert_eq!(r.view, (0, len));
+        r.release();
+        assert!(r.pull.is_none() && (r.from, r.to) == chosen);
     }
 
     #[test]
