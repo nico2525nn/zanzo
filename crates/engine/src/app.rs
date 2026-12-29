@@ -618,7 +618,7 @@ struct Last {
 fn copy_now(pressed: Ticks) -> Result<()> {
     let l = last(pressed)?;
     let name = format!("{} {}", l.format.game, l.name);
-    let file = zanzo_pc::share::make(&l.c, &l.media, (l.from, l.to), l.c.audio.voice, &name, &Default::default())?;
+    let file = zanzo_pc::share::make(&l.c, &l.media, (l.from, l.to), l.c.audio.voice, &name, zanzo_pc::share::Pace::Gentle, &Default::default())?;
     zanzo_pc::share::copy(&file)?;
     if let Some(what) = l.missing {
         bail!(tf!("Copied, but the end is missing its {what}: capture had stopped", "コピーしましたが、{what}の取り込みが止まっていて、最後の部分が入っていません"));

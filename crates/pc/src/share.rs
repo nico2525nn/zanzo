@@ -9,6 +9,15 @@ use zanzo_core::lang::tr;
 use std::sync::Arc;
 use zanzo_core::media::Media;
 use zanzo_core::progress::{Progress, during};
+
+/// 急いで作るか。
+#[derive(Clone, Copy, PartialEq)]
+pub enum Pace {
+    /// 画面の前で待っている。
+    Hurry,
+    /// ゲームの途中。邪魔をしない代わりに、3倍ほどかかる（優先度を下げると、GPU の圧縮まで遅くなる。実測）。
+    Gentle,
+}
 use zanzo_core::{Ticks, mp4, tf};
 
 /// コピーした動画の置き場所。貼り付けが終わるまで要るので、すぐには消さない。
@@ -33,7 +42,7 @@ pub fn can_shrink(limit: u64, length: Ticks) -> bool {
 }
 
 /// `[from, to)` を、上限に収まる1つの MP4 にする。`name` は拡張子なし。
-pub fn make(c: &Config, all: &Media, (from, to): (Ticks, Ticks), voice: bool, name: &str, p: &Arc<Progress>) -> Result<PathBuf> {
+pub fn make(c: &Config, all: &Media, (from, to): (Ticks, Ticks), voice: bool, name: &str, pace: Pace, p: &Arc<Progress>) -> Result<PathBuf> {
     let dir = place()?;
     tidy(&dir);
     let shown = all.slice(from, to)?.pick(voice);
@@ -52,7 +61,7 @@ pub fn make(c: &Config, all: &Media, (from, to): (Ticks, Ticks), voice: bool, na
         let source = out.with_extension("part");
         let r = all.slice(key, shown.end).map(|m| m.pick(voice)).and_then(|raw| {
             write(&raw, &source)?;
-            shrink(&source, &out, shown.start - raw.start, shown.duration(), limit, p)
+            shrink(&source, &out, shown.start - raw.start, shown.duration(), limit, pace, p)
         });
         std::fs::remove_file(&source).ok();
         r
@@ -83,16 +92,18 @@ fn reserve(dir: &Path, name: &str) -> Result<PathBuf> {
 }
 
 /// GPU での作り直しは、別のプロセスに頼む。録画中のプロセスを太らせず、失敗しても巻き込まない。
-fn shrink(from: &Path, to: &Path, skip: Ticks, length: Ticks, limit: u64, p: &Arc<Progress>) -> Result<()> {
+fn shrink(from: &Path, to: &Path, skip: Ticks, length: Ticks, limit: u64, pace: Pace, p: &Arc<Progress>) -> Result<()> {
     let exe = std::env::current_exe()?.with_file_name("zanzo.exe");
     let mut cmd = Command::new(exe);
     cmd.arg("--shrink").arg(from).arg(to).args([skip.to_string(), length.to_string(), limit.to_string()]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // ゲームより後回しにする
-        cmd.creation_flags(0x0000_4000);
+        // BELOW_NORMAL か NORMAL。指定しないと、頼んだ側の優先度を引き継ぐ
+        cmd.creation_flags(if pace == Pace::Gentle { 0x4000 } else { 0x20 });
     }
+    #[cfg(not(windows))]
+    let _ = pace;
     let failed = || tr("Could not make the clip smaller", "クリップを小さくできませんでした");
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context(failed())?;
     p.expect(length as u64);

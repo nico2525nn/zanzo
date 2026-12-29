@@ -249,7 +249,7 @@ pub fn copy(s: &mut State, small: bool) {
         Origin::Saved(c) => c.info.name.clone(),
     };
     let c = limited(s, small);
-    copy_made(s, small, move |p| share::make(&c, &media, range, voice, &name, p));
+    copy_made(s, small, move |p| share::make(&c, &media, range, voice, &name, share::Pace::Hurry, p));
 }
 /// 縮めないなら、上限のない設定にする。
 fn limited(s: &State, small: bool) -> Config {
@@ -268,7 +268,7 @@ pub fn copy_clip(s: &mut State, clip: Clip, small: bool) {
         if !small {
             return Ok(clip.path());
         }
-        share::make(&c, &media, (clip.from(), clip.to()), clip.voice(), &clip.info.name, p)
+        share::make(&c, &media, (clip.from(), clip.to()), clip.voice(), &clip.info.name, share::Pace::Hurry, p)
     });
 }
 fn copy_made(s: &mut State, small: bool, make: impl FnOnce(&std::sync::Arc<zanzo_core::progress::Progress>) -> anyhow::Result<std::path::PathBuf> + Send + 'static) {
