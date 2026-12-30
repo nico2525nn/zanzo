@@ -482,31 +482,28 @@ pub fn write(m: &Media, out: &mut impl Write) -> Result<u64> {
 
 /// 元のファイルを動かさずに、1本の MP4 として読めるようにしたもの。
 ///
-/// 目次だけを作り、中身は元のファイルをそのまま並べて見せる。
+/// 目次だけを作り、中身は元のファイルから、[`write`] が書くのと同じ順に並べて見せる。
+/// 元のファイルの並びのまま見せると、余白と切り出した動画の間で大きく飛ぶ。Windows の再生部品は、そこを終わりと誤解した（実測）。
 pub struct Virtual {
     head: Vec<u8>,
-    parts: Vec<(u64, u64, Source)>,
+    /// 元のファイルで連続している塊。(このファイルでの位置, 元のファイルの番号, そこでの位置)
+    parts: Vec<(u64, u32, u64)>,
+    sources: Vec<Source>,
     len: u64,
 }
 
 impl Virtual {
     pub fn new(m: &Media) -> Result<Self> {
-        ensure!(!m.video.samples.is_empty(), "no video");
-        let mut starts = Vec::new();
-        let mut body = 0u64;
-        for s in &m.sources {
-            starts.push(body);
-            body += s.size()?;
+        let Plan { head, order, body } = plan(m)?;
+        let mut parts: Vec<(u64, u32, u64)> = Vec::new();
+        let mut at = head.len() as u64;
+        for s in &order {
+            if parts.last().is_none_or(|(p, source, offset)| *source != s.source || offset + (at - p) != s.offset) {
+                parts.push((at, s.source, s.offset));
+            }
+            at += u64::from(s.size);
         }
-        let audio = m.audio.as_ref();
-        let head = head(m, body, &|is_video, i| {
-            let s = if is_video { &m.video.samples[i] } else { &audio.expect("audio").samples[i] };
-            starts[s.source as usize] + s.offset
-        });
-        let h = head.len() as u64;
-        let ends = starts.iter().skip(1).copied().chain([body]);
-        let parts = starts.iter().zip(ends).zip(&m.sources).map(|((a, b), s)| (h + a, h + b, s.clone())).collect();
-        Ok(Self { head, parts, len: h + body })
+        Ok(Self { len: head.len() as u64 + body, head, parts, sources: m.sources.clone() })
     }
 }
 
@@ -514,6 +511,7 @@ impl ReadAt for Virtual {
     /// 継ぎ目をまたいで、渡された分を埋めきる。短い読み取りをファイルの終わりとみなす再生部品がある。
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
         let mut done = 0;
+        let mut i = self.parts.partition_point(|p| p.0 <= offset);
         while done < dst.len() {
             let (at, rest) = (offset + done as u64, &mut dst[done..]);
             let n = if let Some(head) = usize::try_from(at).ok().and_then(|o| self.head.get(o..)).filter(|r| !r.is_empty()) {
@@ -521,10 +519,17 @@ impl ReadAt for Virtual {
                 rest[..n].copy_from_slice(&head[..n]);
                 n
             } else {
-                let i = self.parts.partition_point(|p| p.1 <= at);
-                let Some((start, end, source)) = self.parts.get(i) else { break };
+                let end = self.parts.get(i).map_or(self.len, |p| p.0);
+                if at >= end {
+                    if i >= self.parts.len() {
+                        break;
+                    }
+                    i += 1;
+                    continue;
+                }
+                let (start, source, from) = self.parts[i - 1];
                 let n = (end - at).min(rest.len() as u64) as usize;
-                source.read_exact_at(at - start, &mut rest[..n])?;
+                self.sources[source as usize].read_exact_at(from + (at - start), &mut rest[..n])?;
                 n
             };
             done += n;

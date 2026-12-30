@@ -474,7 +474,10 @@ impl Clip {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(m),
             Err(e) => return Err(e).context(tr("Cannot read the spare footage", "余白のファイルを読めません")),
         };
-        merge(m, ring::raw(&file)?, file, &self.info.format)
+        let mut m = merge(m, ring::raw(&file)?, file, &self.info.format)?;
+        // 余白の映像はキーフレームから始まり、音はその少し後から始まる。そのままだと、音だけが早く鳴る再生ソフトがある
+        ring::quiet_gaps(&mut m);
+        Ok(m)
     }
 
     /// 範囲を変える。狭くも広くもできる。

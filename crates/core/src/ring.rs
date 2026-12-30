@@ -279,8 +279,13 @@ fn join(sources: Vec<Source>, segments: Vec<(u32, (Format, u64, Vec<Row>))>) -> 
     Ok((m, format))
 }
 
+pub(crate) fn quiet_gaps(m: &mut Media) {
+    for a in [&mut m.audio, &mut m.voiced].into_iter().flatten() {
+        fill_quiet(a, m.start, &mut m.sources);
+    }
+}
 /// 音のない所に、無音を入れる。`start` からの、始まりの遅れも埋める。間を空けたままにすると、後ろの音が前へ詰まる再生ソフトがある。
-fn quiet_gaps(a: &mut Track, start: Ticks, sources: &mut Vec<Source>) {
+fn fill_quiet(a: &mut Track, start: Ticks, sources: &mut Vec<Source>) {
     /// 48kHz ステレオの AAC-LC の、無音の1つ分（1024サンプル）と、その形式の印。
     const SILENCE: [u8; 6] = [0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c];
     const FORMAT: [u8; 2] = [0x11, 0x90];
@@ -600,9 +605,7 @@ pub fn snapshot_of(dir: &Path, session: u64, last: Ticks) -> Result<(Media, Form
     let from = m.end - last;
     let mut m = if m.start < from { m.slice(from, m.end)? } else { m };
     // 切り出した後で埋める。スリープを挟んだ録画では、途切れが何十時間にもなる
-    for a in [&mut m.audio, &mut m.voiced].into_iter().flatten() {
-        quiet_gaps(a, m.start, &mut m.sources);
-    }
+    quiet_gaps(&mut m);
     Ok((m, f))
 }
 

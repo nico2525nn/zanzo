@@ -225,6 +225,34 @@ fn a_cut_starts_exactly_and_stays_in_sync() {
     assert!(times(&back).iter().zip(times(&cut)).all(|(a, b)| (a - b).abs() < SECOND / 10_000));
 }
 
+/// 切り直しの画面で見る、余白とつないだもの。編集リストを見ない再生ソフトでも合い、データは再生する順に並ぶ。
+#[test]
+fn a_clip_with_its_margin_plays_in_sync_everywhere() {
+    let d = Dir::new("whole");
+    let m = open(&encode(&d.0, 12, &["-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-bf", "0", "-ac", "2"]));
+    let format = record(&d.0.join("ring"), &m, 900 * SECOND);
+    let (all, _) = ring::snapshot(&d.0.join("ring"), 900 * SECOND).unwrap();
+    // 余白を付けて保存するときは、キーフレームの間から始まる
+    let part = all.slice(EPOCH + secs(1.7), EPOCH + secs(11.5)).unwrap();
+    let mut c = Clip::create(&shelf(&d.0.join("clips")), new_clip(&part, &format, 5.3, 8.4)).unwrap();
+    for _ in 0..2 {
+        let whole = c.media().unwrap();
+        let v = mp4::view(&whole).unwrap();
+        let mut b = vec![0; v.size().unwrap() as usize];
+        v.read_exact_at(0, &mut b).unwrap();
+        let out = d.0.join("whole.mp4");
+        fs::write(&out, b).unwrap();
+        let (light, sound) = beats_unedited(&out);
+        assert_eq!((light.len(), sound.len()), (11, 10), "{light:?} {sound:?}");
+        assert!(light[1..].iter().zip(&sound).all(|(l, s)| (l - s).abs() < 0.04), "{light:?} {sound:?}");
+        let made = open(&out);
+        let mut order: Vec<_> = made.video.samples.iter().chain(&made.audio.as_ref().unwrap().samples).collect();
+        order.sort_by_key(|s| s.offset);
+        assert!(order.windows(2).all(|w| w[0].dts - w[1].dts < SECOND), "データの並びが、再生する順と違う");
+        c.recut(EPOCH + secs(4.1), EPOCH + secs(9.2), false).unwrap();
+    }
+}
+
 /// 映像や音が途中から始まっても、編集リストを見ない再生ソフトで、もう片方と合う。
 #[test]
 fn a_late_start_stays_in_sync_everywhere() {
