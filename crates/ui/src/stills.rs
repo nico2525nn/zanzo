@@ -1,54 +1,100 @@
 //! 帯と一覧に並べる、小さな絵。
 //!
-//! 要るキーフレームだけを詰めた短い動画を作り、GPU に復号と縮小をまとめて頼む。
+//! 要るコマだけを詰めた短い動画を作り、GPU に復号と縮小をまとめて頼む。
 //! 普通に再生部品で位置を変えながら1枚ずつ取るより、ずっと速い。
 
 use crate::scene::Picture;
-use anyhow::Result;
+use anyhow::{Context, Result};
+use std::collections::BTreeMap;
 use zanzo_core::media::{Media, Sample, Track};
 use zanzo_core::{SECOND, Ticks, mp4};
 
-/// 1枚の長さ。
-const EACH: Ticks = SECOND / 2;
+/// 集めたコマを並べる間隔。元の時刻のまま不揃いに並べると、Windows の画像の変換が、間を均して違うコマを出す（実測）。
+const EACH: Ticks = SECOND / 60;
 
-/// これより細かく並べるときは、キーフレームでなく、そのコマを出す。
-const FINE: Ticks = SECOND;
+/// `t` に見せる絵。
+pub fn one(media: &Media, t: Ticks, width: u32) -> Option<Picture> {
+    let mut got = None;
+    make(media, &[t], false, width, &mut |_, p| {
+        got = p;
+        true
+    });
+    got
+}
 
-/// `media` の `times`（早い順）の絵を、幅 `width` で作る。だめだったものは `None`。
-pub fn make(media: &Media, times: &[Ticks], width: u32) -> Vec<Option<Picture>> {
+/// `times` の絵を幅 `width` で作り、できたものから、その番号と一緒に `done` へ渡す。だめだったものは `None`。
+/// `done` が偽を返したら、残りをやめる。
+///
+/// `fine` なら、その時刻のコマ。そうでなければ、手前のキーフレーム。ずっと速い。
+pub fn make(media: &Media, times: &[Ticks], fine: bool, width: u32, done: &mut dyn FnMut(usize, Option<Picture>) -> bool) {
     // 縦横比を保った偶数の大きさ
     let size = (width & !1, (width * media.height / media.width.max(1)).max(2) & !1);
-    let fine = times.windows(2).any(|w| w[1] - w[0] < FINE);
-    let r = if fine { exact(media, times, size) } else { coarse(media, times, size) };
-    r.unwrap_or_else(|e| {
-        zanzo_pc::log("ui", &format!("stills: {e:#}"));
-        vec![None; times.len()]
-    })
+    let mut left: Vec<usize> = (0..times.len()).collect();
+    let r = pick(media, times, fine).and_then(|(file, targets)| {
+        decode(file, &targets, size, &mut |n, p| {
+            let mut go = true;
+            left.retain(|i| {
+                let hit = go && targets[*i] == n;
+                if hit {
+                    go = done(*i, Some(p.clone()));
+                }
+                !hit
+            });
+            go
+        })
+    });
+    match r {
+        // 途中でやめた
+        Ok(false) => return,
+        Ok(true) => {}
+        Err(e) => zanzo_pc::log("ui", &format!("stills: {e:#}")),
+    }
+    for i in left {
+        if !done(i, None) {
+            return;
+        }
+    }
 }
 
-/// 一番近い、手前のキーフレーム。
-fn coarse(media: &Media, times: &[Ticks], size: (u32, u32)) -> Result<Vec<Option<Picture>>> {
-    let key = |(i, t): (usize, &Ticks)| {
-        let pts = EACH * i as Ticks;
-        Some(Sample { pts, dts: pts, duration: EACH, ..media.video.samples[media.video.key_before(*t)?] })
-    };
-    let samples: Vec<_> = times.iter().enumerate().filter_map(key).collect();
-    let end = EACH * samples.len() as Ticks;
+/// 要るコマと、その復号に要るコマだけを集めた動画。`times` のそれぞれに見せるコマが、その中で何番目に出るかも返す。
+fn pick(media: &Media, times: &[Ticks], fine: bool) -> Result<(Vec<u8>, Vec<usize>)> {
+    let all = &media.video.samples;
+    // キーフレームごとの、どこまで要るか
+    let mut runs: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut wanted = Vec::with_capacity(times.len());
+    for t in times {
+        let key = media.video.key_before(*t).context("no key frame")?;
+        let (mut last, mut shown) = (key, key);
+        // 見せる順に並んでいるとは限らないので、次のキーフレームまで見る
+        for i in (key + 1..all.len()).take_while(|i| fine && !all[*i].key).filter(|i| all[*i].pts <= *t) {
+            last = i;
+            if all[i].pts > all[shown].pts {
+                shown = i;
+            }
+        }
+        let end = runs.entry(key).or_insert(last);
+        *end = last.max(*end);
+        wanted.push(shown);
+    }
+    let mut samples: Vec<Sample> = Vec::new();
+    let mut shown: Vec<(Ticks, usize)> = Vec::new();
+    for i in runs.into_iter().flat_map(|(a, b)| a..=b) {
+        shown.push((all[i].pts, samples.len()));
+        samples.push(Sample { dts: EACH * samples.len() as Ticks, duration: EACH, ..all[i] });
+    }
+    // 見せる順に、等間隔に並べ直す。解くより前には見せられないので、その分だけ全体を遅らせる
+    shown.sort_unstable();
+    let slip = shown.iter().enumerate().map(|(rank, (_, n))| n.saturating_sub(rank)).max().unwrap_or(0);
+    for (rank, (_, n)) in shown.iter().enumerate() {
+        samples[*n].pts = EACH * (rank + slip) as Ticks;
+    }
+    let targets = wanted.iter().map(|i| shown.partition_point(|(pts, _)| *pts < all[*i].pts)).collect();
+    let (start, end) = (EACH * slip as Ticks, EACH * (slip + samples.len()) as Ticks);
     let video = Track { samples, entry: media.video.entry.clone(), timescale: media.video.timescale };
-    let short = Media { sources: media.sources.clone(), video, audio: None, voiced: None, width: media.width, height: media.height, start: 0, end };
-    let mut file = Vec::new();
+    let short = Media { sources: media.sources.clone(), video, audio: None, voiced: None, width: media.width, height: media.height, start, end };
+    let mut file = Vec::with_capacity(mp4::written_size(&short)? as usize);
     mp4::write(&short, &mut file)?;
-    decode(file, &(0..times.len() as Ticks).map(|i| EACH * i).collect::<Vec<_>>(), size)
-}
-
-/// その時刻のコマ。手前のキーフレームから、順に復号する。
-fn exact(media: &Media, times: &[Ticks], size: (u32, u32)) -> Result<Vec<Option<Picture>>> {
-    let (Some(first), Some(last)) = (times.first(), times.last()) else { return Ok(Vec::new()) };
-    let key = media.video.key_before(*first).map_or(media.start, |i| media.video.samples[i].pts).max(media.start);
-    let part = Media { audio: None, voiced: None, ..media.slice(key, last + SECOND / 5)? };
-    let mut file = Vec::new();
-    mp4::write(&part, &mut file)?;
-    decode(file, &times.iter().map(|t| t - part.start).collect::<Vec<_>>(), size)
+    Ok((file, targets))
 }
 
 #[cfg(all(windows, not(feature = "fake")))]
@@ -58,15 +104,15 @@ use win::decode;
 mod win {
     use crate::gpu;
     use crate::scene::Picture;
+    use super::EACH;
     use anyhow::{Context, Result};
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::UI::Shell::SHCreateMemStream;
     use windows::core::Interface;
-    use zanzo_core::{SECOND, Ticks};
+    
 
-    /// `times`（早い順）に見えているコマを取り出す。
-    pub fn decode(file: Vec<u8>, times: &[Ticks], (w, h): (u32, u32)) -> Result<Vec<Option<Picture>>> {
-        let mut out = Vec::with_capacity(times.len());
+    /// `targets` 番目のコマを、復号できた順に `done` へ渡す。`done` が偽を返したら、やめて偽を返す。
+    pub fn decode(file: Vec<u8>, targets: &[usize], (w, h): (u32, u32), done: &mut dyn FnMut(usize, &Picture) -> bool) -> Result<bool> {
         let gpu = gpu::shared()?;
         unsafe {
             let stream = MFCreateMFByteStreamOnStream(&SHCreateMemStream(Some(&file)).context("out of memory")?)?;
@@ -84,27 +130,22 @@ mod win {
             t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
             t.SetUINT64(&MF_MT_FRAME_SIZE, u64::from(w) << 32 | u64::from(h))?;
             reader.SetCurrentMediaType(video, None, &t)?;
-            // 次のコマが来て初めて、前のコマがいつまで見えていたかが分かる
-            let mut before: Option<IMFSample> = None;
-            while out.len() < times.len() {
+            loop {
                 let (mut flags, mut time, mut sample) = (0, 0, None);
                 reader.ReadSample(video, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))?;
-                let ended = flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0;
-                if sample.is_some() || ended {
-                    let until = if ended { Ticks::MAX } else { time - SECOND / 1000 };
-                    let seen = times[out.len()..].iter().take_while(|t| **t < until).count();
-                    if seen > 0 {
-                        let p = before.as_ref().map(|s| pixels(s, w, h)).transpose()?;
-                        out.extend(std::iter::repeat_n(p, seen));
+                if let Some(s) = sample {
+                    let n = ((time + EACH / 2) / EACH) as usize;
+                    if targets.contains(&n)
+                        && !done(n, &pixels(&s, w, h)?)
+                    {
+                        return Ok(false);
                     }
-                    before = sample;
                 }
-                if ended {
-                    break;
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    return Ok(true);
                 }
             }
         }
-        Ok(out)
     }
 
     unsafe fn pixels(s: &IMFSample, w: u32, h: u32) -> Result<Picture> {
@@ -125,7 +166,72 @@ mod win {
 
 /// Windows の外では、色を変えた模様を返す。
 #[cfg(any(not(windows), feature = "fake"))]
-fn decode(_: Vec<u8>, times: &[Ticks], (w, h): (u32, u32)) -> Result<Vec<Option<Picture>>> {
+#[allow(clippy::needless_pass_by_value)]
+fn decode(_: Vec<u8>, targets: &[usize], (w, h): (u32, u32), done: &mut dyn FnMut(usize, &Picture) -> bool) -> Result<bool> {
     let one = |n: usize| (0..w * h).flat_map(move |i| [(i % w * 160 / w) as u8, (i / w * 160 / h) as u8, (n * 37 % 160) as u8, 255]).collect();
-    Ok((0..times.len()).map(|n| Some(Picture::new(w, h, one(n)))).collect())
+    Ok(targets.iter().all(|n| done(*n, &Picture::new(w, h, one(*n)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// 4コマごとにキーフレーム。大きさで見分ける。`pts` は、解く順に並べた、見せる番号。
+    fn media(pts: &[i64], every: usize) -> Media {
+        let each = SECOND / 30;
+        let sample = |(n, p): (usize, &i64)| Sample { source: 0, offset: 0, size: *p as u32 + 1, pts: p * each, dts: n as Ticks * each - 2 * each, duration: each, key: n % every == 0 };
+        let video = Track { samples: pts.iter().enumerate().map(sample).collect(), entry: [&[0, 0, 0, 16][..], b"avc1", &[0; 8]].concat(), timescale: 90_000 };
+        Media { sources: vec![Arc::new(vec![0u8; 100])], video, width: 1920, height: 1080, end: pts.len() as Ticks * each, ..Default::default() }
+    }
+    /// `times`（番号）に見せるコマの大きさと、集めたコマの数。
+    fn picked(m: &Media, times: &[i64], fine: bool) -> (Vec<u32>, usize) {
+        // コマの途中の時刻でも、そのコマが見えている
+        let times: Vec<_> = times.iter().map(|n| n * SECOND / 30 + SECOND / 100).collect();
+        let (file, targets) = pick(m, &times, fine).unwrap();
+        let made = mp4::open(Arc::new(file)).unwrap().video.samples;
+        let mut shown = made.clone();
+        shown.sort_by_key(|s| s.pts);
+        // 間が空いていると、違うコマが出る
+        assert!(shown.windows(2).all(|w| (w[1].pts - w[0].pts - EACH).abs() < SECOND / 10_000));
+        (targets.iter().map(|n| shown[*n].size - 1).collect(), made.len())
+    }
+
+    #[test]
+    fn only_the_frames_that_matter_are_gathered() {
+        let m = media(&(0..40).collect::<Vec<_>>(), 10);
+        assert_eq!(picked(&m, &[3, 25, 39], false), (vec![0, 20, 30], 3));
+        assert_eq!(picked(&m, &[3, 25, 26], true), (vec![3, 25, 26], 4 + 7));
+        // 同じコマを2回頼んでもよい
+        assert_eq!(picked(&m, &[12, 12], true), (vec![12, 12], 3));
+    }
+
+    #[test]
+    fn reordered_frames_are_found() {
+        let m = media(&[0, 3, 1, 2, 6, 4, 5, 9, 7, 8, 10, 13, 11, 12, 16, 14, 15, 19, 17, 18], 10);
+        let all: Vec<i64> = (0..20).collect();
+        assert_eq!(picked(&m, &all, true), ((0..20).collect(), 20));
+        assert_eq!(picked(&m, &[4, 11], true), (vec![4, 11], 6 + 3));
+        assert_eq!(picked(&m, &[4, 11], false), (vec![0, 10], 2));
+    }
+
+    #[test]
+    fn nothing_more_is_made_once_told_to_stop() {
+        let m = media(&(0..40).collect::<Vec<_>>(), 10);
+        let times: Vec<_> = (0..4).map(|n| n * SECOND / 3).collect();
+        let mut got = Vec::new();
+        make(&m, &times, false, 200, &mut |i, p| {
+            got.push((i, p.is_some()));
+            got.len() < 2
+        });
+        assert_eq!(got, [(0, true), (1, true)]);
+        // 読めなくても、全部に返事がある
+        let broken = Media { sources: vec![Arc::new(Vec::new())], ..m };
+        let mut failed = 0;
+        make(&broken, &times, false, 200, &mut |_, p| {
+            failed += i32::from(p.is_none());
+            true
+        });
+        assert_eq!(failed, 4);
+    }
 }

@@ -5,6 +5,7 @@ use crate::scene::{Picture, Scroll};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 use zanzo_core::clip::Clip;
 use zanzo_core::config::{Action, Config};
@@ -109,8 +110,10 @@ pub struct Reel {
     pub marks: Vec<Ticks>,
     pub player: Player,
     /// 帯の絵。作っている間と、作れなかったものは `None`。
-    tiles: HashMap<Ticks, Option<Picture>>,
-    moved: f64,
+    /// 帯の絵。作れなかったものは `None`。
+    tiles: HashMap<Still, Option<Picture>>,
+    /// 作っている途中の絵。
+    making: Option<Making>,
     pub from: Ticks,
     pub to: Ticks,
     /// 帯に見えている範囲。
@@ -143,6 +146,42 @@ pub struct Saved {
 
 /// 帯に並べる小さな絵の、多くてもこれくらいという数。
 const TILES: Ticks = 10;
+/// 覚えておく絵の数。1枚は約90KB。
+const MOST_TILES: usize = 200;
+/// これより細かく並べるときは、キーフレームでなく、そのコマを出す。
+const FINE: Ticks = SECOND;
+
+/// 帯の絵1枚。
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Still {
+    pub at: Ticks,
+    /// その時刻のコマか、手前のキーフレームか。
+    pub fine: bool,
+}
+impl Still {
+    /// `t` から `step` の間に置く1枚。端のコマは暗転などが多いので、真ん中の絵を使う。
+    fn new(t: Ticks, step: Ticks, end: Ticks) -> Self {
+        Self { at: (t + step / 2).min(end), fine: step < FINE }
+    }
+}
+
+/// 裏で作っている絵。
+#[derive(Clone)]
+pub struct Making {
+    /// まだできていないもの。早い順で、細かさは全部同じ。
+    pub left: Vec<Still>,
+    /// もう要らない。
+    pub stop: Arc<AtomicBool>,
+}
+
+/// 見えている範囲に合う、絵の間隔。
+fn step((a, b): (Ticks, Ticks)) -> Ticks {
+    [1, 2, 5, 10, 20, 50, 100, 200, 600, 1200].map(|s| s * SECOND / 10).into_iter().find(|s| (b - a) / s <= TILES).unwrap_or(300 * SECOND)
+}
+/// `[a, b)` にかかる絵の、始まりの時刻。`s` から `step` ごとに並ぶ。
+fn grid((a, b): (Ticks, Ticks), step: Ticks, s: Ticks, e: Ticks) -> impl Iterator<Item = Ticks> + use<> {
+    ((a - s).div_euclid(step).max(0)..).map(move |n| s + n * step).take_while(move |t| *t < b.min(e))
+}
 /// これより狭くは拡大しない。60fps なら、1コマが15ほどの幅になる。
 const MIN_VIEW: Ticks = SECOND;
 /// 開いたときに見せる長さ。
@@ -158,6 +197,14 @@ fn play(media: &Media, voice: bool) -> anyhow::Result<Player> {
     Player::new(mp4::view(&media.clone().pick(voice))?)
 }
 
+impl Drop for Reel {
+    fn drop(&mut self) {
+        if let Some(m) = &self.making {
+            m.stop.store(true, Relaxed);
+        }
+    }
+}
+
 impl Reel {
     pub fn new(origin: Origin, media: Media, format: Format, marks: Vec<Ticks>, last: Ticks, voice: bool) -> anyhow::Result<Self> {
         let (from, to, voice) = match &origin {
@@ -166,7 +213,7 @@ impl Reel {
         };
         let voice = voice && media.voiced.is_some();
         let player = play(&media, voice)?;
-        let mut r = Self { origin, sessions: Sessions::default(), media: Arc::new(media), format, marks, player, tiles: HashMap::new(), moved: f64::NAN, from, to, view: (0, 0), goal: None, gliding: None, scrub: None, pull: None, bounded: false, touched: None, voice, saved: None, last };
+        let mut r = Self { origin, sessions: Sessions::default(), media: Arc::new(media), format, marks, player, tiles: HashMap::new(), making: None, from, to, view: (0, 0), goal: None, gliding: None, scrub: None, pull: None, bounded: false, touched: None, voice, saved: None, last };
         r.fit();
         r.seek(r.from + SLACK);
         Ok(r)
@@ -206,7 +253,7 @@ impl Reel {
     fn show(&mut self, view: (Ticks, Ticks)) {
         self.goal = None;
         if view != self.view {
-            (self.view, self.moved) = (view, f64::NAN);
+            self.view = view;
         }
     }
     /// なめらかに動かす。
@@ -281,7 +328,6 @@ impl Reel {
             let q = 1.0 - (-dt * 22.0).exp();
             let step = |v: Ticks, to: Ticks| v + ((to - v) as f64 * q) as Ticks;
             let next = (step(self.view.0, a), step(self.view.1, b));
-            self.moved = f64::NAN;
             if (next.0 - a).abs() + (next.1 - b).abs() < (b - a) / 1000 {
                 (self.view, self.goal) = ((a, b), None);
             } else {
@@ -488,59 +534,62 @@ impl Reel {
     }
     /// 帯に並べる絵の間隔。切りのよい時刻にそろえるので、ずらしても拡大しても使い回せる。
     pub fn step(&self) -> Ticks {
-        let len = self.view.1 - self.view.0;
-        [1, 2, 5, 10, 20, 50, 100, 200, 600, 1200].map(|s| s * SECOND / 10).into_iter().find(|s| len / s <= TILES).unwrap_or(300 * SECOND)
+        step(self.view)
     }
-    /// 今見えている範囲の絵の時刻。
+    /// 今見えている範囲の絵の、始まりの時刻。
     pub fn tile_times(&self) -> impl Iterator<Item = Ticks> + use<> {
-        let (step, (a, b), (s, e)) = (self.step(), self.view, self.span());
-        let first = (a - s).div_euclid(step);
-        (first..).map(move |n| s + n * step).take_while(move |t| *t < b.min(e))
+        let (s, e) = self.span();
+        grid(self.view, step(self.view), s, e)
     }
     /// `t` から始まる1枚の絵。まだなければ、一番近い時刻のもの。拡大の途中で黒くしない。
     pub fn tile(&self, t: Ticks) -> Option<&Picture> {
-        let t = self.tile_middle(t);
-        let near = || self.tiles.iter().filter_map(|(at, p)| Some(((at - t).abs(), p.as_ref()?))).min_by_key(|x| x.0).map(|x| x.1);
-        self.tiles.get(&t).and_then(Option::as_ref).or_else(near)
+        let want = Still::new(t, self.step(), self.media.end);
+        let near = || self.tiles.iter().filter_map(|(k, p)| Some(((k.at - want.at).abs(), p.as_ref()?))).min_by_key(|x| x.0).map(|x| x.1);
+        self.tiles.get(&want).and_then(Option::as_ref).or_else(near)
     }
     /// `t` から始まる1枚が、もう作ってあるか。
     #[cfg(all(windows, feature = "snap"))]
     pub fn has_tile(&self, t: Ticks) -> bool {
-        self.tiles.get(&self.tile_middle(t)).is_some_and(Option::is_some)
+        self.tiles.get(&Still::new(t, self.step(), self.media.end)).is_some_and(Option::is_some)
     }
-    /// 1枚の真ん中の時刻。端のコマは暗転などが多い。
-    fn tile_middle(&self, t: Ticks) -> Ticks {
-        (t + self.step() / 2).min(self.media.end)
-    }
-    /// 足りない絵の時刻。動かしている間は、落ち着くまで待つ。待つなら残り秒数を返す。
-    pub fn missing_tiles(&mut self, clock: f64) -> Result<Vec<Ticks>, f64> {
-        // 先に見せるべき映像を待たせない
-        if self.tiles.is_empty() && !self.player.is_shown() && self.player.failed().is_none() {
-            return Ok(Vec::new());
-        }
-        let missing: Vec<Ticks> = self.tile_times().map(|t| self.tile_middle(t)).filter(|t| !self.tiles.contains_key(t)).collect();
-        if missing.is_empty() {
-            return Ok(missing);
-        }
-        if self.moved.is_nan() {
-            self.moved = clock;
-        }
-        let wait = if self.tiles.is_empty() { 0.0 } else { 0.12 - (clock - self.moved) };
-        if wait > 0.0 {
-            return Err(wait);
-        }
-        if self.tiles.len() + missing.len() > 60 {
-            let keep: Vec<Ticks> = self.tile_times().map(|t| self.tile_middle(t)).collect();
-            self.tiles.retain(|t, _| keep.contains(t));
-        }
-        self.tiles.extend(missing.iter().map(|t| (*t, None)));
-        Ok(missing)
-    }
-    pub fn set_tiles(&mut self, made: impl Iterator<Item = (Ticks, Option<Picture>)>) {
-        for (t, p) in made {
-            if let Some(slot) = self.tiles.get_mut(&t) {
-                *slot = p;
+    /// 次に作る絵。なければ `None`。作っている間も `None` だが、もう見えない絵を作っていたら、やめさせる。
+    pub fn next_tiles(&mut self) -> Option<Making> {
+        // 動いている途中なら、行き先の絵を作る
+        let (a, b) = self.aim();
+        let (each, (s, e)) = (step((a, b)), self.span());
+        let missing = |a: Ticks, b: Ticks| grid((a, b), each, s, e).map(|t| Still::new(t, each, e)).filter(|k| !self.tiles.contains_key(k)).collect::<Vec<_>>();
+        let mut need = missing(a, b);
+        if let Some(m) = &self.making {
+            if !need.is_empty() && !need.iter().any(|k| m.left.contains(k)) {
+                m.stop.store(true, Relaxed);
             }
+            return None;
+        }
+        // 見えている分ができたら、両隣も用意しておく
+        let beside = (b - a) / 2;
+        if need.is_empty() {
+            need = missing(a - beside, b + beside);
+        }
+        if need.is_empty() {
+            return None;
+        }
+        if self.tiles.len() + need.len() > MOST_TILES {
+            let near: Vec<_> = grid((a - beside, b + beside), each, s, e).map(|t| Still::new(t, each, e)).collect();
+            self.tiles.retain(|k, _| near.contains(k));
+        }
+        let making = Making { left: need, stop: Arc::default() };
+        self.making = Some(making.clone());
+        Some(making)
+    }
+    /// 頼んだ絵が1枚できた。`done` なら、もう来ない。前に見ていたものの分なら、使わない。
+    pub fn set_tile(&mut self, from: &Making, made: Option<(Still, Option<Picture>)>) {
+        let Some(m) = self.making.as_mut().filter(|m| Arc::ptr_eq(&m.stop, &from.stop)) else { return };
+        match made {
+            Some((k, p)) => {
+                m.left.retain(|x| *x != k);
+                self.tiles.insert(k, p);
+            }
+            None => self.making = None,
         }
     }
     /// 1コマ進める・戻す。

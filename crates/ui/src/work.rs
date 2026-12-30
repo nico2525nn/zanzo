@@ -424,30 +424,32 @@ pub fn rename(s: &mut State, name: String) {
     });
 }
 
-/// 帯の、足りない絵を作る。待つ必要があれば、残り秒数を返す。
-pub fn tiles(s: &mut State, clock: f64) -> Option<f64> {
-    let r = s.reel.as_mut().filter(|_| s.page == Page::Edit)?;
-    let times = match r.missing_tiles(clock) {
-        Ok(t) if t.is_empty() => return None,
-        Ok(t) => t,
-        Err(wait) => return Some(wait),
-    };
-    // 端のコマは暗転などが多いので、間隔の真ん中の絵を使う
-    let (media, half, turn) = (r.media.clone(), r.step() / 2, s.turn);
+/// 帯の、足りない絵を作る。できたものから並べる。
+pub fn tiles(s: &mut State) {
+    let Some(r) = s.reel.as_mut().filter(|_| s.page == Page::Edit) else { return };
+    let Some(making) = r.next_tiles() else { return };
+    let media = r.media.clone();
+    let m = making.clone();
     let work = move || {
-        let at: Vec<_> = times.iter().map(|t| (t + half).min(media.end)).collect();
-        let made = stills::make(&media, &at, 200);
-        (times, made)
+        let at: Vec<_> = m.left.iter().map(|k| k.at).collect();
+        stills::make(&media, &at, m.left[0].fine, 200, &mut |i, p| {
+            let from = m.clone();
+            post(move |s| {
+                if let Some(r) = &mut s.reel {
+                    r.set_tile(&from, Some((from.left[i], p)));
+                }
+            });
+            !m.stop.load(Relaxed)
+        });
     };
-    spawn(work, move |s, (times, made)| {
-        if let Some(r) = s.reel.as_mut().filter(|_| s.turn == turn) {
-            r.set_tiles(times.into_iter().zip(made));
+    spawn(work, move |s, ()| {
+        if let Some(r) = &mut s.reel {
+            r.set_tile(&making, None);
         }
     });
-    None
 }
 
-/// 一覧の、見えている所の絵を作る。
+/// 一覧の、見えている所の絵を作る。できたものから並べる。
 pub fn covers(s: &mut State) {
     let clips = s.missing_covers();
     if clips.is_empty() {
@@ -455,20 +457,16 @@ pub fn covers(s: &mut State) {
     }
     s.making_covers = true;
     let work = move || {
-        let one = |c: &Clip| {
-            let m = c.media().ok()?;
-            stills::make(&m, &[c.from() + (c.to() - c.from()) * 2 / 5], 640).pop()?
-        };
-        clips.iter().map(|c| (c.id.clone(), one(c))).collect::<Vec<_>>()
-    };
-    spawn(work, |s, made| {
-        s.making_covers = false;
-        for (id, p) in made {
-            if let Some(slot) = s.covers.get_mut(&id) {
-                *slot = p;
-            }
+        for c in clips {
+            let p = c.media().ok().and_then(|m| stills::one(&m, c.from() + (c.to() - c.from()) * 2 / 5, 640));
+            post(move |s| {
+                if let Some(slot) = s.covers.get_mut(&c.id) {
+                    *slot = p;
+                }
+            });
         }
-    });
+    };
+    spawn(work, |s, ()| s.making_covers = false);
 }
 
 pub fn import(s: &mut State) {

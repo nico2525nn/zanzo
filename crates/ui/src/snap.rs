@@ -44,6 +44,7 @@ fn snap(out: &str, scene: &str, scale: f32, hover: Option<String>, scroll: Optio
     match scene {
         // 画像に写すクリップを、録画から作る
         "seed" => return seed(&s.config),
+        "strip" => return strip(s, out),
         "library" => work::library(&mut s),
         "settings" => s.go(Page::Settings),
         "clip" => {
@@ -105,7 +106,7 @@ fn snap(out: &str, scene: &str, scale: f32, hover: Option<String>, scroll: Optio
     let mut items = items;
     // 映像は別の面に出るので、同じ所の絵を代わりに置く
     if let (Some(at), Some(r)) = (video, &s.reel)
-        && let Some(p) = stills::make(&r.media, &[r.now()], 1920).pop().flatten()
+        && let Some(p) = stills::one(&r.media, r.now(), 1920)
         && let Some(i) = items.iter().position(|i| matches!(i.shape, Shape::Box { .. }) && i.at.w == view::PANEL.0 && i.at.y > 0.0)
     {
         items.insert(i + 1, crate::scene::Item { at, ink: crate::scene::Color(0, 1.0), shape: Shape::Picture { picture: p, radius: 0.0 }, clip: None });
@@ -160,6 +161,86 @@ fn seed(c: &zanzo_core::config::Config) -> Result<()> {
         zanzo_pc::keep(c, New { media: &part, format: &format, name: zanzo_pc::stamp(format.epoch_ms + to / 10_000), from, to, voice: false, marks: &[], origin: None, note: None })?;
     }
     Ok(())
+}
+
+/// 帯の絵が、操作からどれだけで並ぶかを測る。`ZANZO_HOME` の設定にある録画を読むだけ。
+fn strip(mut s: State, out: &str) -> Result<()> {
+    use crate::state::Grab;
+    let full = |r: &Reel| r.aim() == r.view && r.tile_times().all(|t| r.has_tile(t));
+    let part = |r: &Reel| {
+        let all: Vec<bool> = r.tile_times().map(|t| r.has_tile(t)).collect();
+        all.iter().filter(|x| **x).count() as f64 / all.len().max(1) as f64
+    };
+    let began = Instant::now();
+    let turn = |s: &mut State| {
+        work::collect(s);
+        crate::poll(s, began.elapsed().as_secs_f64());
+        if let Some(h) = s.reel.as_ref().filter(|r| r.player.is_ready()).and_then(|r| r.player.surface()) {
+            unsafe { windows::Win32::Foundation::CloseHandle(h) }.ok();
+        }
+        rest(4);
+    };
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+    let log = std::cell::RefCell::new(String::new());
+    // 1つめは冷えた状態、2つめは温まった状態
+    for n in ["冷えた状態で開く", "もう一度開く"] {
+        s.reel = None;
+        let t = Instant::now();
+        work::live(&mut s);
+        let mut at = [f64::NAN; 4];
+        while at.iter().any(|x| x.is_nan()) && ms(t) < 5000.0 {
+            turn(&mut s);
+            let Some(r) = &s.reel else { continue };
+            for (slot, done) in at.iter_mut().zip([true, r.player.is_shown(), part(r) > 0.0, full(r)]) {
+                if slot.is_nan() && done {
+                    *slot = ms(t);
+                }
+            }
+        }
+        *log.borrow_mut() += &format!("{n}: 読み込み {:.0} 映像 {:.0} 最初の絵 {:.0} 全部の絵 {:.0} ms\n", at[0], at[1], at[2], at[3]);
+    }
+    let r = s.reel.as_mut().context("no reel")?;
+    r.to_start();
+    let act = |s: &mut State, name: &str, f: &dyn Fn(&mut Reel)| {
+        let t = Instant::now();
+        s.reel.iter_mut().for_each(f);
+        let mut first = f64::NAN;
+        while ms(t) < 5000.0 && !s.reel.as_ref().is_some_and(full) {
+            turn(s);
+            if first.is_nan() && s.reel.as_ref().is_some_and(|r| part(r) > 0.0) {
+                first = ms(t);
+            }
+        }
+        let r = s.reel.as_ref().expect("reel");
+        *log.borrow_mut() += &format!("{name}: 最初 {first:.0} 全部 {:.0} ms（{}秒ごと {}枚）\n", ms(t), zanzo_core::to_secs(r.step()), r.tile_times().count());
+        // 次の操作まで、少し手を止める
+        let t = Instant::now();
+        while ms(t) < 500.0 {
+            turn(s);
+        }
+    };
+    for n in 0..6 {
+        act(&mut s, &format!("拡大{}", n + 1), &|r| r.zoom(400.0, view::FILM.w, 0.45));
+        act(&mut s, "  半分送る", &|r| r.pan(0.5));
+        act(&mut s, "  1画面戻る", &|r| r.pan(-1.0));
+    }
+    for (n, len) in [("1分を見ながら引き続ける", 60.0), ("10秒を見ながら引き続ける", 10.0), ("2秒を見ながら引き続ける", 2.0)] {
+        act(&mut s, n, &|r| r.zoom(400.0, view::FILM.w, len / zanzo_core::to_secs(r.aim().1 - r.aim().0) as f32));
+        let Some(r) = s.reel.as_mut() else { continue };
+        r.grab(Grab::Pan, 0.0, view::FILM.w);
+        let (t, mut seen, mut count) = (Instant::now(), 0.0, 0.0);
+        while ms(t) < 1500.0 {
+            let x = ms(t) as f32 * 0.6;
+            s.reel.iter_mut().for_each(|r| r.pull_to(x));
+            turn(&mut s);
+            seen += s.reel.as_ref().map_or(0.0, part);
+            count += 1.0;
+        }
+        s.reel.iter_mut().for_each(Reel::release);
+        *log.borrow_mut() += &format!("  引いている間、正しい絵が出ていた割合 {:.0}%\n", seen / count * 100.0);
+    }
+    *log.borrow_mut() += &format!("メモリ {} MB\n", memory());
+    Ok(std::fs::write(out, log.into_inner())?)
 }
 
 /// 使っているメモリ（MB）。

@@ -1156,6 +1156,7 @@ mod tests {
     use zanzo_core::SECOND as S;
     use zanzo_core::media::{Media, Sample, Track};
     use zanzo_core::ring::Format;
+    use std::sync::atomic::Ordering::Relaxed;
 
     /// 字の幅の、おおよその値。
     struct Rough;
@@ -1323,6 +1324,44 @@ mod tests {
         assert!((r.place(at) * FILM.w - 300.0).abs() < 2.0);
         r.release();
         assert!((r.from - at).abs() <= S / 60 && r.pull.is_none());
+    }
+
+    #[test]
+    fn pictures_are_made_for_where_the_view_is_going() {
+        let mut s = state();
+        let r = reel(&mut s);
+        let finish = |r: &mut Reel| {
+            let m = r.next_tiles().unwrap();
+            for k in &m.left {
+                r.set_tile(&m, Some((*k, None)));
+            }
+            r.set_tile(&m, None);
+            m.left
+        };
+        // 開いたらすぐ、見えている分。作っている間は、次を頼まない
+        let seen = r.tile_times().count();
+        let first = r.next_tiles().unwrap();
+        assert_eq!(first.left.len(), seen);
+        assert!(r.next_tiles().is_none() && !first.stop.load(Relaxed));
+        // 拡大し始めたら、動き終わる前に、行き先の分へ移る。前の分は、もう要らない
+        r.zoom(400.0, FILM.w, 0.1);
+        assert!(r.view != r.aim() && r.next_tiles().is_none() && first.stop.load(Relaxed));
+        r.set_tile(&first, None);
+        let (a, b) = r.aim();
+        let next = finish(r);
+        assert!(next.iter().all(|k| (a - S..b + S).contains(&k.at)) && next.len() >= 9);
+        // 見えている分ができたら、両隣。それで終わり
+        let beside = finish(r);
+        assert!(beside.iter().any(|k| k.at < a) && beside.iter().any(|k| k.at > b) && beside.iter().all(|k| !next.contains(k)));
+        assert!(r.next_tiles().is_none());
+        // 遅れて届いた、前の頼みの分は使わない
+        r.zoom(0.0, FILM.w, 1000.0);
+        let now = r.next_tiles().unwrap();
+        r.set_tile(&first, None);
+        assert!(r.next_tiles().is_none() && !now.stop.load(Relaxed));
+        // 閉じたら、やめさせる
+        s.reel = None;
+        assert!(now.stop.load(Relaxed));
     }
 
     #[test]

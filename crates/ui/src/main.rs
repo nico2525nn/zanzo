@@ -36,9 +36,7 @@ fn poll(s: &mut State, clock: f64) -> f64 {
             wait = until - clock;
         }
     }
-    if let Some(t) = work::tiles(s, clock) {
-        wait = wait.min(t);
-    }
+    work::tiles(s);
     if let Some(r) = &mut s.reel {
         r.player.tick();
         if r.player.is_playing() {
