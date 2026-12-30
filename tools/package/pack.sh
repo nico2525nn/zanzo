@@ -2,6 +2,8 @@
 # 配布する1つのファイル target/dist/ZanzoSetup.exe を作る。
 set -e
 cd "$(dirname "$0")/../.."
+# 作った人のフォルダの場所を、配るファイルに残さない
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=$HOME=~ --remap-path-prefix=$PWD=zanzo"
 T=x86_64-pc-windows-gnu; B=target/$T/release; D=target/dist
 cargo build -q --release -p zanzo-engine --target $T &
 cargo build -q --profile screen -p zanzo-ui --target $T --target-dir target/screen
