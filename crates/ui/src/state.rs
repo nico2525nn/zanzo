@@ -224,6 +224,11 @@ impl Reel {
         let player = play(&self.media, voice)?;
         player.set_muted(muted);
         (self.player, self.voice, self.scrub) = (player, voice, None);
+        // GPU の装置が使えなくなって作れなかった絵を、もう一度作る。途中のものも、作れないまま終わる
+        if let Some(m) = self.making.take() {
+            m.stop.store(true, Relaxed);
+        }
+        self.tiles.retain(|_, p| p.is_some());
         self.seek(at);
         if playing {
             self.player.play();

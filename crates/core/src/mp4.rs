@@ -837,6 +837,8 @@ fn assemble(tracks: Vec<Head>, sources: Vec<Source>) -> Result<Media> {
             s.shift(-h.lead);
         }
         for (s, (dts, pts)) in h.track.samples.iter_mut().zip(&h.hidden) {
+            // 終わりの時刻は、詰めても変わっていない
+            s.duration += s.pts - *pts;
             (s.dts, s.pts) = (*dts, *pts);
         }
         exact |= !h.hidden.is_empty();

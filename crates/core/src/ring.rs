@@ -290,17 +290,19 @@ fn fill_quiet(a: &mut Track, start: Ticks, sources: &mut Vec<Source>) {
     const SILENCE: [u8; 6] = [0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c];
     const FORMAT: [u8; 2] = [0x11, 0x90];
     const LONG: Ticks = 1024 * SECOND / 48_000;
+    /// これより長い途切れは、そのままにする。スリープを挟んだクリップでは何十時間にもなり、目次だけで数百 MB になる。
+    const MOST: Ticks = 3600 * SECOND;
     if !a.entry.windows(2).any(|w| w == FORMAT) {
         return;
     }
     let source = sources.len() as u32;
     let mut out: Vec<Sample> = Vec::with_capacity(a.samples.len());
-    if let Some(first) = a.samples.first() {
+    if let Some(first) = a.samples.first().filter(|s| s.pts - start < MOST) {
         let late = (first.pts - start + LONG / 2).max(0) / LONG;
         out.extend((1..=late).rev().map(|n| Sample { source, offset: 0, size: SILENCE.len() as u32, pts: first.pts - n * LONG, dts: first.pts - n * LONG, duration: LONG, key: true }));
     }
     for s in &a.samples {
-        while let Some(end) = out.last().map(Sample::end).filter(|end| s.pts - end > LONG / 2) {
+        while let Some(end) = out.last().map(Sample::end).filter(|end| (LONG / 2 + 1..MOST).contains(&(s.pts - end))) {
             out.push(Sample { source, offset: 0, size: SILENCE.len() as u32, pts: end, dts: end, duration: LONG, key: true });
         }
         out.push(*s);

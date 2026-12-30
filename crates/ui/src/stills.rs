@@ -47,6 +47,7 @@ pub fn make(media: &Media, times: &[Ticks], fine: bool, width: u32, done: &mut d
         // 途中でやめた
         Ok(false) => return,
         Ok(true) => {}
+        Err(_) if cfg!(test) => {}
         Err(e) => zanzo_pc::log("ui", &format!("stills: {e:#}")),
     }
     for i in left {

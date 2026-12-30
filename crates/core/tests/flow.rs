@@ -253,6 +253,33 @@ fn a_clip_with_its_margin_plays_in_sync_everywhere() {
     }
 }
 
+/// 選んだ範囲の間ずっと絵が止まっていても、長さは変わらず、何度でも切り直せる。
+#[test]
+fn a_cut_inside_a_still_picture_keeps_its_length() {
+    let d = Dir::new("frozen");
+    let m = open(&sample(&d.0, 10));
+    let format = Format { video_entry: m.video.entry.clone(), audio_entry: m.audio.as_ref().unwrap().entry.clone(), audio_rate: 48_000, width: 320, height: 180, ..Default::default() };
+    for silent in [true, false] {
+        let mut still = m.clone();
+        still.video.samples.truncate(3);
+        if silent {
+            still.audio = None;
+        }
+        still.hold(10 * SECOND);
+        for s in still.video.samples.iter_mut().chain(still.audio.iter_mut().flat_map(|a| &mut a.samples)) {
+            s.shift(EPOCH);
+        }
+        (still.start, still.end) = (still.start + EPOCH, still.end + EPOCH);
+        let mut c = Clip::create(&shelf(&d.0.join(format!("clips{silent}"))), new_clip(&still, &format, 6.0, 10.0)).unwrap();
+        for _ in 0..3 {
+            let whole = c.media().unwrap();
+            assert!((c.to() - c.from() - 4 * SECOND).abs() < SECOND / 20 && (whole.video.end().unwrap() - EPOCH - 10 * SECOND).abs() < SECOND / 20, "{:?}", whole.video.end());
+            let (from, to) = (c.from(), c.to());
+            c.recut(from, to, false).unwrap();
+        }
+    }
+}
+
 /// 映像や音が途中から始まっても、編集リストを見ない再生ソフトで、もう片方と合う。
 #[test]
 fn a_late_start_stays_in_sync_everywhere() {

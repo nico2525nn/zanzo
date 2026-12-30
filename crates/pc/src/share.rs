@@ -56,13 +56,11 @@ pub fn make(c: &Config, all: &Media, (from, to): (Ticks, Ticks), voice: bool, na
         p.expect(size);
         during(p, || write(&shown, &out))
     } else {
-        // 復号はキーフレームから始まる。その手前からの映像と音を渡し、どこから見せるかを伝える
-        let key = shown.video.start().unwrap_or(shown.start).min(shown.start);
+        // 復号はキーフレームから始まる。そこから全部見せるファイルにして渡し、どこから要るかを伝える
+        let start = shown.start;
+        let raw = Media { start: shown.video.start().unwrap_or(start).min(start), ..shown };
         let source = out.with_extension("part");
-        let r = all.slice(key, shown.end).map(|m| m.pick(voice)).and_then(|raw| {
-            write(&raw, &source)?;
-            shrink(&source, &out, shown.start - raw.start, shown.duration(), limit, pace, p)
-        });
+        let r = write(&raw, &source).and_then(|()| shrink(&source, &out, start - raw.start, raw.end - start, limit, pace, p));
         std::fs::remove_file(&source).ok();
         r
     };
