@@ -139,16 +139,63 @@ pub fn mp4a(rate: u32, channels: u16, bitrate: u32, asc: &[u8]) -> Vec<u8> {
     })
 }
 
+/// 映像の先頭にある、見せないコマの本当の時刻を控えておく箱。切り直しで範囲を広げるときに使う。
+const HIDDEN: &[u8; 4] = b"zhid";
+
+/// ファイルに書く時刻（トラックの細かさで）。
+struct Clock {
+    /// 各サンプルの (解く時刻, 見せる時刻)。
+    at: Vec<(i64, i64)>,
+    /// トラックの終わり。
+    end: i64,
+    /// 見せ始める所。編集リストで、ここから見せるように伝える。負なら、その分だけ遅れて始まる。
+    lead: i64,
+    /// 先頭からこの数だけは、本当の時刻と違う。
+    moved: usize,
+}
+
+impl Clock {
+    /// そのまま並べる。
+    fn plain(t: &Track, start: Ticks) -> Self {
+        // 端数が溜まらないよう、絶対時刻を丸めてから差を取る
+        let at = |ticks: Ticks| rescale(ticks - t.samples[0].dts, t.timescale);
+        Self { at: t.samples.iter().map(|s| (at(s.dts), at(s.pts))).collect(), end: at(t.end().unwrap_or(0)), lead: at(start), moved: 0 }
+    }
+    /// 始点より前のコマを、ごく短い間に詰める。
+    ///
+    /// 始点より前は復号のためだけにあり、編集リストで飛ばす。ところが Windows の再生部品は編集リストを見ない。
+    /// 本当の時刻のまま書くと、映像だけが最大1秒ほど遅れて見える（実測）。詰めておけば、どの再生ソフトでも合う。
+    fn packed(t: &Track, start: Ticks) -> Self {
+        let early = t.samples.partition_point(|s| s.dts < start);
+        // 見せないコマを、見せる順に並べる。1コマに、時刻の最小の1目盛りを使う
+        let mut order: Vec<usize> = (0..early).filter(|i| t.samples[*i].pts < start).collect();
+        order.sort_by_key(|i| t.samples[*i].pts);
+        // 解くより前に見せることはできない。解く順と見せる順が違うときは、その分だけ後ろへずらす
+        let slip = order.iter().enumerate().map(|(rank, i)| i.saturating_sub(rank)).max().unwrap_or(0);
+        let lead = (early + slip) as i64;
+        let at = |ticks: Ticks| lead + rescale(ticks - start, t.timescale);
+        let mut out: Vec<(i64, i64)> = t.samples.iter().enumerate().map(|(i, s)| (if i < early { i as i64 } else { at(s.dts) }, at(s.pts))).collect();
+        for (rank, i) in order.iter().enumerate() {
+            out[*i].1 = (rank + slip) as i64;
+        }
+        let mut moved = early;
+        // 始点にまだコマがなければ、最初のコマを始点から見せる
+        if t.start().is_some_and(|first| first > start) {
+            out[0] = (out[0].0.min(lead), lead);
+            moved = moved.max(1);
+        }
+        Self { at: out, end: at(t.end().unwrap_or(0)), lead, moved }
+    }
+}
+
 /// 1本分のトラック。`place` はサンプルの書き込み先の位置を返す。
 fn trak(id: u32, t: &Track, m: &Media, video: bool, place: &dyn Fn(usize) -> u64, wide: bool) -> Vec<u8> {
-    let base = t.samples[0].dts;
-    // 端数が溜まらないよう、絶対時刻を丸めてから差を取る
-    let at = |ticks: Ticks| rescale(ticks - base, t.timescale);
+    let clock = if video { Clock::packed(t, m.start) } else { Clock::plain(t, m.start) };
     let n = t.samples.len();
     let mut stts: Vec<(u32, u32)> = Vec::new();
     for i in 0..n {
-        let next = if i + 1 < n { t.samples[i + 1].dts } else { t.end().unwrap_or(0) };
-        let d = (at(next) - at(t.samples[i].dts)).max(1) as u32;
+        let next = clock.at.get(i + 1).map_or(clock.end, |c| c.0);
+        let d = (next - clock.at[i].0).max(1) as u32;
         match stts.last_mut() {
             Some((c, v)) if *v == d => *c += 1,
             _ => stts.push((1, d)),
@@ -156,8 +203,8 @@ fn trak(id: u32, t: &Track, m: &Media, video: bool, place: &dyn Fn(usize) -> u64
     }
     // 解く時刻と見せる時刻の差
     let mut ctts: Vec<(u32, u32)> = Vec::new();
-    for s in &t.samples {
-        let d = (at(s.pts) - at(s.dts)).max(0) as u32;
+    for (dts, pts) in &clock.at {
+        let d = (pts - dts).max(0) as u32;
         match ctts.last_mut() {
             Some((c, v)) if *v == d => *c += 1,
             _ => ctts.push((1, d)),
@@ -204,11 +251,10 @@ fn trak(id: u32, t: &Track, m: &Media, video: bool, place: &dyn Fn(usize) -> u64
             p32(b, if video { m.height << 16 } else { 0 });
         }));
         b.extend(boxed(b"edts", |b| {
-            let lead = m.start - base;
             b.extend(full(b"elst", 1, 0, |b| {
-                if lead < 0 {
+                if clock.lead < 0 {
                     // 先頭より遅れて始まるトラック
-                    let gap = rescale(-lead, MOVIE_SCALE) as u64;
+                    let gap = (-clock.lead * i64::from(MOVIE_SCALE) / i64::from(t.timescale)) as u64;
                     p32(b, 2);
                     p64(b, gap);
                     p64(b, u64::MAX);
@@ -218,11 +264,21 @@ fn trak(id: u32, t: &Track, m: &Media, video: bool, place: &dyn Fn(usize) -> u64
                 } else {
                     p32(b, 1);
                     p64(b, shown);
-                    p64(b, rescale(lead, t.timescale) as u64);
+                    p64(b, clock.lead as u64);
                 }
                 p32(b, 0x10000);
             }));
         }));
+        if clock.moved > 0 {
+            b.extend(boxed(b"udta", |b| {
+                b.extend(boxed(HIDDEN, |b| {
+                    for s in &t.samples[..clock.moved] {
+                        p64(b, (s.dts - m.start) as u64);
+                        p64(b, (s.pts - m.start) as u64);
+                    }
+                }));
+            }));
+        }
         b.extend(boxed(b"mdia", |b| {
             b.extend(full(b"mdhd", 1, 0, |b| {
                 p64(b, 0);
@@ -526,6 +582,8 @@ struct Head {
     height: u32,
     /// 編集リストで飛ばす長さ（正）または遅れ（負）。
     lead: Ticks,
+    /// 先頭のサンプルの、始点から見た本当の (解く時刻, 見せる時刻)。
+    hidden: Vec<(Ticks, Ticks)>,
 }
 
 fn heads(moov: &[u8]) -> Result<Vec<(Head, &[u8])>> {
@@ -570,6 +628,8 @@ fn heads(moov: &[u8]) -> Result<Vec<(Head, &[u8])>> {
                 }
             }
         }
+        let hidden = path(trak, &[b"udta", HIDDEN]).unwrap_or_default().as_chunks::<16>().0;
+        let hidden = hidden.iter().filter_map(|c| Some((be64(c, 0)? as Ticks, be64(c, 8)? as Ticks))).collect();
         let head = Head {
             id,
             video,
@@ -577,6 +637,7 @@ fn heads(moov: &[u8]) -> Result<Vec<(Head, &[u8])>> {
             width: be32(tkhd, dims).unwrap_or(0) >> 16,
             height: be32(tkhd, dims + 4).unwrap_or(0) >> 16,
             lead,
+            hidden,
         };
         out.push((head, stbl));
     }
@@ -764,12 +825,16 @@ pub fn open_fragments(init: &[u8], chunks: Vec<Source>) -> Result<Media> {
 
 fn assemble(tracks: Vec<Head>, sources: Vec<Source>) -> Result<Media> {
     let mut m = Media { sources, ..Media::default() };
-    let mut found = false;
+    let (mut found, mut exact) = (false, false);
     for mut h in tracks {
         // 編集リストの分をずらし、再生の始まりを 0 にそろえる
         for s in &mut h.track.samples {
             s.shift(-h.lead);
         }
+        for (s, (dts, pts)) in h.track.samples.iter_mut().zip(&h.hidden) {
+            (s.dts, s.pts) = (*dts, *pts);
+        }
+        exact |= !h.hidden.is_empty();
         if h.video {
             h.track.fill_gaps();
         }
@@ -783,7 +848,8 @@ fn assemble(tracks: Vec<Head>, sources: Vec<Source>) -> Result<Media> {
     let ends = [m.video.end(), m.audio.as_ref().and_then(Track::end)];
     m.end = ends.into_iter().flatten().max().unwrap_or(0);
     let starts = [m.video.start(), m.audio.as_ref().and_then(Track::start)];
-    m.start = starts.into_iter().flatten().min().unwrap_or(0).max(0);
+    // 控えがあれば、始点は 0 と分かっている。最初のコマが、それより後のこともある
+    m.start = if exact { 0 } else { starts.into_iter().flatten().min().unwrap_or(0).max(0) };
     if m.video.samples.is_empty() && m.audio.is_none() {
         bail!("no video or audio");
     }

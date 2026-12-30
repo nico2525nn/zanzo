@@ -96,6 +96,19 @@ fn frames(p: &Path) -> Vec<(f64, String)> {
         (c[2].parse::<f64>().unwrap(), c[5].to_string())
     }).collect()
 }
+/// 編集リストを見ない再生ソフトでの、光った時刻と鳴った時刻。Windows の再生部品がそう。
+fn beats_unedited(p: &Path) -> (Vec<f64>, Vec<f64>) {
+    let mut b = fs::read(p).unwrap();
+    let moov = b.windows(4).position(|w| w == b"mdat").unwrap();
+    for i in 0..moov {
+        if &b[i..i + 4] == b"edts" {
+            b[i..i + 4].copy_from_slice(b"free");
+        }
+    }
+    let plain = p.with_extension("plain.mp4");
+    fs::write(&plain, b).unwrap();
+    beats(&plain)
+}
 /// 光った時刻と鳴った時刻（それぞれ秒）。
 fn beats(p: &Path) -> (Vec<f64>, Vec<f64>) {
     let p = p.to_str().unwrap();
@@ -167,6 +180,9 @@ fn reordered_frames_keep_their_order_and_timing() {
         let (l, s) = beats(&c.path());
         assert_eq!((l.len(), s.len()), (5, 5), "{l:?} {s:?}");
         assert!((l[0] - 0.6).abs() < 0.02 && l.iter().zip(&s).all(|(l, s)| (l - s).abs() < 0.03), "{l:?} {s:?}");
+        let (l, s) = beats_unedited(&c.path());
+        assert_eq!((l.len(), s.len()), (5, 5), "{l:?} {s:?}");
+        assert!((l[0] - 0.6).abs() < 0.02 && l.iter().zip(&s).all(|(l, s)| (l - s).abs() < 0.04), "{l:?} {s:?}");
         for _ in 0..3 {
             c.recut(from + secs(4.3), from + secs(5.1), false).unwrap();
             c.recut(from, all.end, false).unwrap();
@@ -197,9 +213,43 @@ fn a_cut_starts_exactly_and_stays_in_sync() {
     for (l, s) in light.iter().zip(&sound) {
         assert!((l - s).abs() < 0.03, "映像 {l} 音 {s}");
     }
+    let (light, sound) = beats_unedited(&out);
+    assert_eq!((light.len(), sound.len()), (5, 5), "{light:?} {sound:?}");
+    assert!((light[0] - 0.6).abs() < 0.02 && light.iter().zip(&sound).all(|(l, s)| (l - s).abs() < 0.04), "{light:?} {sound:?}");
     // 読み戻しても範囲が同じ
     let back = open(&out);
     assert!((back.duration() - cut.duration()).abs() < SECOND / 50, "{} {}", back.duration(), cut.duration());
+    // 見せないコマの時刻も、元のまま戻る。範囲を広げたときに要る
+    let times = |m: &Media| m.video.samples.iter().map(|s| s.pts - m.start).collect::<Vec<_>>();
+    assert_eq!(times(&back).len(), times(&cut).len());
+    assert!(times(&back).iter().zip(times(&cut)).all(|(a, b)| (a - b).abs() < SECOND / 10_000));
+}
+
+/// 映像や音が途中から始まっても、編集リストを見ない再生ソフトで、もう片方と合う。
+#[test]
+fn a_late_start_stays_in_sync_everywhere() {
+    let d = Dir::new("head");
+    let m = open(&encode(&d.0, 6, &["-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-bf", "0", "-ac", "2"]));
+    let part: Vec<_> = tracks(&m).into_iter().filter(|(v, s)| *v || s.pts > 14 * SECOND / 10).collect();
+    let format = Format { video_entry: m.video.entry.clone(), audio_entry: m.audio.as_ref().unwrap().entry.clone(), audio_rate: 48_000, width: 320, height: 180, ..Default::default() };
+    record_as(&d.0.join("ring"), 1, &m, &part, &format, 900 * SECOND);
+    let (all, _) = ring::snapshot(&d.0.join("ring"), 900 * SECOND).unwrap();
+    let out = d.0.join("sound.mp4");
+    save(&all, &out);
+    let (light, sound) = beats_unedited(&out);
+    assert_eq!((light.len(), sound.len()), (6, 4), "{light:?} {sound:?}");
+    assert!(light[2..].iter().zip(&sound).all(|(l, s)| (l - s).abs() < 0.04), "{light:?} {sound:?}");
+    // 映像のほうが遅い
+    let mut late = m.clone();
+    late.video.samples.drain(..60);
+    late.start = secs(0.5);
+    late.audio.as_mut().unwrap().samples.retain(|s| s.end() > secs(0.5));
+    let out = d.0.join("picture.mp4");
+    save(&late, &out);
+    let (light, sound) = beats_unedited(&out);
+    assert!(light[1..].iter().zip(&sound[1..]).all(|(l, s)| (l - s).abs() < 0.04), "{light:?} {sound:?}");
+    let back = open(&out);
+    assert!((back.video.start().unwrap() - back.start - secs(0.5)).abs() < SECOND / 1000);
 }
 
 #[test]
@@ -612,12 +662,12 @@ fn a_crash_between_equal_sizes_loses_nothing() {
     record_as(&d.0.join("ring"), 1, &m, &all, &format, 900 * SECOND);
     let (all, f) = ring::snapshot(&d.0.join("ring"), 900 * SECOND).unwrap();
     let root = d.0.join("clips");
-    let mut c = Clip::create(&shelf(&root), new_clip(&all, &f, 2.1, 4.0)).unwrap();
+    let mut c = Clip::create(&shelf(&root), new_clip(&all, &f, 2.102, 4.0)).unwrap();
     let mp4 = c.path();
     let old = (fs::read(root.join(DB)).unwrap(), fs::read(&mp4).unwrap());
     let margin = root.join(".zanzo").join(margin_name(&root));
     let kept = (margin.clone(), fs::read(margin).unwrap());
-    c.recut(EPOCH + secs(2.3), EPOCH + secs(4.0), false).unwrap();
+    c.recut(EPOCH + secs(2.108), EPOCH + secs(4.0), false).unwrap();
     assert_eq!(fs::metadata(&mp4).unwrap().len() as usize, old.1.len());
     let after = d.0.join("after");
     fs::create_dir_all(after.join(".zanzo")).unwrap();
@@ -628,7 +678,7 @@ fn a_crash_between_equal_sizes_loses_nothing() {
     fs::write(&kept.0, &kept.1).unwrap();
     clip::recover(&shelf(&root));
     let c = &clip::list(&shelf(&root)).unwrap()[0];
-    assert!((c.from() - EPOCH - secs(2.1)).abs() < SECOND / 100);
+    assert!((c.from() - EPOCH - secs(2.102)).abs() < SECOND / 1000);
     assert_eq!(c.media().unwrap().video.samples.len(), 360);
 }
 
