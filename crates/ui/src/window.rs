@@ -86,7 +86,8 @@ fn spot(l: LPARAM) -> (f32, f32) {
 }
 
 fn held(k: VIRTUAL_KEY) -> bool {
-    unsafe { GetKeyState(i32::from(k.0)) < 0 }
+    // 検査では、その間にゲームなどで押しているキーを拾わない
+    !crate::pc::TRIAL && unsafe { GetKeyState(i32::from(k.0)) < 0 }
 }
 
 fn pressed(w: WPARAM, l: LPARAM) -> Option<Press> {
