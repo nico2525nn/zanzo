@@ -187,8 +187,13 @@ fn uninstall(quiet: bool) -> Result<()> {
     let me = to.join(REMOVER);
     if std::env::current_exe().is_ok_and(|p| p == me) {
         use std::os::windows::process::CommandExt;
-        let script = format!("/d /c ping -n 3 127.0.0.1 >nul & del \"{}\" & rmdir \"{}\"", me.display(), to.display());
-        std::process::Command::new("cmd").raw_arg(script).creation_flags(CREATE_NO_WINDOW.0).current_dir(std::env::temp_dir()).spawn()?;
+        std::process::Command::new("cmd")
+            .env("ZANZO_ME", &me)
+            .env("ZANZO_DIR", &to)
+            .raw_arg(r#"/d /v:off /c ping -n 3 127.0.0.1 >nul & del "%ZANZO_ME%" & rmdir "%ZANZO_DIR%""#)
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .current_dir(std::env::temp_dir())
+            .spawn()?;
     } else {
         fs::remove_file(me).ok();
         fs::remove_dir(&to).ok();

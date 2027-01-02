@@ -76,18 +76,21 @@ fn encode(from: &Path, source: &Media, (skip, length): (Ticks, Ticks), p: Plan, 
     let (mut data, mut samples, mut entry) = (Vec::new(), Vec::<Sample>::new(), Vec::new());
     let (mut due, mut ended) = (0, false);
     // 始点より前の最後のコマと、次に渡すと決まっているコマ
-    let (mut before, mut waiting) = (None, None);
+    let (mut before, mut waiting, mut more) = (None, None, true);
     let mut told = 0;
     loop {
         match encoder.wait()? {
             Step::NeedInput if !ended => {
                 let mut next = waiting.take();
-                while next.is_none()
-                    && let Some((t, f)) = frames.next()?
-                {
+                while next.is_none() && more {
+                    let Some((t, f)) = frames.next()? else {
+                        more = false;
+                        break;
+                    };
                     // 復号のためだけのコマと、コマ数を減らすときの間のコマを飛ばす
                     let t = t - skip;
                     if t >= length {
+                        more = false;
                         break;
                     }
                     if t < -every / 2 {
@@ -102,6 +105,10 @@ fn encode(from: &Path, source: &Media, (skip, length): (Ticks, Ticks), p: Plan, 
                             None => Some((t.max(0), f)),
                         };
                     }
+                }
+                // 範囲の間ずっと絵が止まっていたら、直前の1枚だけを送る
+                if next.is_none() && !more && due == 0 {
+                    next = before.take().map(|b| (0, b));
                 }
                 let Some((t, f)) = next else {
                     ended = true;

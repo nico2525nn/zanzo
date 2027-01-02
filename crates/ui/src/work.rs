@@ -458,9 +458,10 @@ pub fn covers(s: &mut State) {
     s.making_covers = true;
     let work = move || {
         for c in clips {
-            let p = c.media().ok().and_then(|m| stills::one(&m, c.from() + (c.to() - c.from()) * 2 / 5, 640));
+            let id = c.id.clone();
+            let p = c.open().ok().and_then(|(c, m)| stills::one(&m, c.from() + (c.to() - c.from()) * 2 / 5, 640));
             post(move |s| {
-                if let Some(slot) = s.covers.get_mut(&c.id) {
+                if let Some(slot) = s.covers.get_mut(&id) {
                     *slot = p;
                 }
             });

@@ -91,7 +91,8 @@ fn pick(media: &Media, times: &[Ticks], fine: bool) -> Result<(Vec<u8>, Vec<usiz
     }
     let targets = wanted.iter().map(|i| shown.partition_point(|(pts, _)| *pts < all[*i].pts)).collect();
     let (start, end) = (EACH * slip as Ticks, EACH * (slip + samples.len()) as Ticks);
-    let video = Track { samples, entry: media.video.entry.clone(), timescale: media.video.timescale };
+    // 元の timescale が小さいと、詰め込みの1目盛りや丸めでコマ位置がずれる
+    let video = Track { samples, entry: media.video.entry.clone(), timescale: mp4::VIDEO_SCALE };
     let short = Media { sources: media.sources.clone(), video, audio: None, voiced: None, width: media.width, height: media.height, start, end };
     let mut file = Vec::with_capacity(mp4::written_size(&short)? as usize);
     mp4::write(&short, &mut file)?;
@@ -131,15 +132,20 @@ mod win {
             t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
             t.SetUINT64(&MF_MT_FRAME_SIZE, u64::from(w) << 32 | u64::from(h))?;
             reader.SetCurrentMediaType(video, None, &t)?;
+            let mut want: Vec<usize> = targets.to_vec();
             loop {
                 let (mut flags, mut time, mut sample) = (0, 0, None);
                 reader.ReadSample(video, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))?;
-                if let Some(s) = sample {
-                    let n = ((time + EACH / 2) / EACH) as usize;
-                    if targets.contains(&n)
-                        && !done(n, &pixels(&s, w, h)?)
-                    {
+                if let Some(s) = sample
+                    && let Ok(n) = usize::try_from((time + EACH / 2).div_euclid(EACH))
+                    && want.contains(&n)
+                {
+                    want.retain(|x| *x != n);
+                    if !done(n, &pixels(&s, w, h)?) {
                         return Ok(false);
+                    }
+                    if want.is_empty() {
+                        return Ok(true);
                     }
                 }
                 if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
@@ -155,7 +161,7 @@ mod win {
             let (mut p, mut n) = (std::ptr::null_mut(), 0);
             b.Lock(&mut p, None, Some(&mut n))?;
             let size = (w * h * 4) as usize;
-            let mut data = std::slice::from_raw_parts(p, (n as usize).min(size)).to_vec();
+            let mut data = if p.is_null() || n == 0 { Vec::new() } else { std::slice::from_raw_parts(p, (n as usize).min(size)).to_vec() };
             b.Unlock()?;
             data.resize(size, 0);
             // 4つ目は使われていない。不透明にする
@@ -214,6 +220,14 @@ mod tests {
         assert_eq!(picked(&m, &all, true), ((0..20).collect(), 20));
         assert_eq!(picked(&m, &[4, 11], true), (vec![4, 11], 6 + 3));
         assert_eq!(picked(&m, &[4, 11], false), (vec![0, 10], 2));
+    }
+
+    #[test]
+    fn low_timescale_keeps_exact_frame_spacing() {
+        let mut m = media(&[0, 3, 1, 2, 6, 4, 5, 9, 7, 8], 10);
+        m.video.timescale = 30;
+        let all: Vec<i64> = (0..10).collect();
+        assert_eq!(picked(&m, &all, true), ((0..10).collect(), 10));
     }
 
     #[test]

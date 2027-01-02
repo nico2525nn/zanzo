@@ -467,15 +467,18 @@ impl Clip {
         if self.info.cut.voice {
             m.voiced = m.audio.take();
         }
-        let Some(margin) = self.margin() else { return Ok(m) };
-        let file: Source = match crate::patient(|| File::open(&margin)) {
-            Ok(f) => Arc::new(f),
-            // 余白だけを消したか、動画だけを移した。広げられないだけで、見ることも短くすることもできる
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(m),
-            Err(e) => return Err(e).context(tr("Cannot read the spare footage", "余白のファイルを読めません")),
-        };
-        let mut m = merge(m, ring::raw(&file)?, file, &self.info.format)?;
-        // 余白の映像はキーフレームから始まり、音はその少し後から始まる。そのままだと、音だけが早く鳴る再生ソフトがある
+        if let Some(margin) = self.margin() {
+            match crate::patient(|| File::open(&margin)) {
+                Ok(f) => {
+                    let file: Source = Arc::new(f);
+                    m = merge(m, ring::raw(&file)?, file, &self.info.format)?;
+                }
+                // 余白だけを消したか、動画だけを移した。広げられないだけで、見ることも短くすることもできる
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).context(tr("Cannot read the spare footage", "余白のファイルを読めません")),
+            }
+        }
+        // 映像がキーフレームから始まり音が後から始まると、音だけが早く鳴る再生ソフトがある
         ring::quiet_gaps(&mut m);
         Ok(m)
     }

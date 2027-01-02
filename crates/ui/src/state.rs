@@ -109,7 +109,6 @@ pub struct Reel {
     pub format: Format,
     pub marks: Vec<Ticks>,
     pub player: Player,
-    /// 帯の絵。作っている間と、作れなかったものは `None`。
     /// 帯の絵。作れなかったものは `None`。
     tiles: HashMap<Still, Option<Picture>>,
     /// 作っている途中の絵。
@@ -176,7 +175,15 @@ pub struct Making {
 
 /// 見えている範囲に合う、絵の間隔。
 fn step((a, b): (Ticks, Ticks)) -> Ticks {
-    [1, 2, 5, 10, 20, 50, 100, 200, 600, 1200].map(|s| s * SECOND / 10).into_iter().find(|s| (b - a) / s <= TILES).unwrap_or(300 * SECOND)
+    let found = [1, 2, 5, 10, 20, 50, 100, 200, 600, 1200].map(|s| s * SECOND / 10).into_iter().find(|s| (b - a) / s <= TILES);
+    if let Some(s) = found {
+        return s;
+    }
+    let mut s = 300 * SECOND;
+    while (b - a) / s > TILES && s <= Ticks::MAX / 2 {
+        s *= 2;
+    }
+    s
 }
 /// `[a, b)` にかかる絵の、始まりの時刻。`s` から `step` ごとに並ぶ。
 fn grid((a, b): (Ticks, Ticks), step: Ticks, s: Ticks, e: Ticks) -> impl Iterator<Item = Ticks> + use<> {
@@ -565,7 +572,9 @@ impl Reel {
         let missing = |a: Ticks, b: Ticks| grid((a, b), each, s, e).map(|t| Still::new(t, each, e)).filter(|k| !self.tiles.contains_key(k)).collect::<Vec<_>>();
         let mut need = missing(a, b);
         if let Some(m) = &self.making {
-            if !need.is_empty() && !need.iter().any(|k| m.left.contains(k)) {
+            // 半分より多くが要らなくなっていたら、新しい範囲へ移る
+            let useful = need.iter().filter(|k| m.left.contains(k)).count();
+            if !need.is_empty() && useful * 2 < m.left.len() {
                 m.stop.store(true, Relaxed);
             }
             return None;

@@ -286,24 +286,30 @@ pub(crate) fn quiet_gaps(m: &mut Media) {
 }
 /// 音のない所に、無音を入れる。`start` からの、始まりの遅れも埋める。間を空けたままにすると、後ろの音が前へ詰まる再生ソフトがある。
 fn fill_quiet(a: &mut Track, start: Ticks, sources: &mut Vec<Source>) {
-    /// 48kHz ステレオの AAC-LC の、無音の1つ分（1024サンプル）と、その形式の印。
+    /// 48kHz ステレオの AAC-LC の、無音の1つ分（1024サンプル）。
     const SILENCE: [u8; 6] = [0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c];
-    const FORMAT: [u8; 2] = [0x11, 0x90];
     const LONG: Ticks = 1024 * SECOND / 48_000;
     /// これより長い途切れは、そのままにする。スリープを挟んだクリップでは何十時間にもなり、目次だけで数百 MB になる。
     const MOST: Ticks = 3600 * SECOND;
-    if !a.entry.windows(2).any(|w| w == FORMAT) {
+    if !matches!(crate::mp4::audio_config(&a.entry), Some([0x11, 0x90] | [0x11, 0x90, 0x56, 0xe5, 0x00])) {
         return;
     }
     let source = sources.len() as u32;
     let mut out: Vec<Sample> = Vec::with_capacity(a.samples.len());
+    let mut budget = MOST;
     if let Some(first) = a.samples.first().filter(|s| s.pts - start < MOST) {
-        let late = (first.pts - start + LONG / 2).max(0) / LONG;
-        out.extend((1..=late).rev().map(|n| Sample { source, offset: 0, size: SILENCE.len() as u32, pts: first.pts - n * LONG, dts: first.pts - n * LONG, duration: LONG, key: true }));
+        // 切り捨てて、始点より前には無音を置かない
+        let late = (first.pts - start).max(0) / LONG;
+        let fill = late.min(budget / LONG);
+        budget -= fill * LONG;
+        out.extend((1..=fill).rev().map(|n| Sample { source, offset: 0, size: SILENCE.len() as u32, pts: first.pts - n * LONG, dts: first.pts - n * LONG, duration: LONG, key: true }));
     }
     for s in &a.samples {
-        while let Some(end) = out.last().map(Sample::end).filter(|end| (LONG / 2 + 1..MOST).contains(&(s.pts - end))) {
+        while budget >= LONG
+            && let Some(end) = out.last().map(Sample::end).filter(|end| (LONG / 2 + 1..MOST).contains(&(s.pts - end)))
+        {
             out.push(Sample { source, offset: 0, size: SILENCE.len() as u32, pts: end, dts: end, duration: LONG, key: true });
+            budget -= LONG;
         }
         out.push(*s);
     }
@@ -633,5 +639,30 @@ mod tests {
         f.write(&mut b);
         assert_eq!(Format::read(&b), Some(f));
         assert!((0..b.len()).all(|n| Format::read(&b[..n]).is_none()));
+    }
+
+    #[test]
+    fn fill_quiet_checks_esds_keeps_start_and_caps_total() {
+        let long = 1024 * SECOND / 48_000;
+        let sample = |t: Ticks| Sample { source: 0, offset: 0, size: 4, pts: t, dts: t, duration: long, key: true };
+        // ビットレートに 0x11 0x90 を含む別形式は触らない
+        let mut other = Track { entry: crate::mp4::mp4a(44_100, 2, 0x0011_9000, &[0x12, 0x10]), timescale: 44_100, samples: vec![sample(SECOND)] };
+        let mut sources = vec![Arc::new(vec![0u8; 4]) as Source];
+        fill_quiet(&mut other, 0, &mut sources);
+        assert_eq!(other.samples.len(), 1);
+        // 頭を埋めても start より前には置かない
+        let mut aac = Track { entry: crate::mp4::mp4a(48_000, 2, 128_000, &[0x11, 0x90]), timescale: 48_000, samples: vec![sample(long * 3 / 2)] };
+        fill_quiet(&mut aac, 0, &mut sources);
+        assert!(aac.samples.first().unwrap().pts >= 0);
+        // 50分の途切れが2回続いても、全体で MOST（60分）以内に抑える
+        let gap = 50 * 60 * SECOND;
+        let mut slept = Track {
+            entry: crate::mp4::mp4a(48_000, 2, 128_000, &[0x11, 0x90]),
+            timescale: 48_000,
+            samples: vec![sample(0), sample(gap), sample(gap * 2)],
+        };
+        let mut sources = vec![Arc::new(vec![0u8; 4]) as Source];
+        fill_quiet(&mut slept, 0, &mut sources);
+        assert!(slept.samples.len() as Ticks * long <= 3600 * SECOND + 3 * long);
     }
 }

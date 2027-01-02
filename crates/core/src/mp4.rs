@@ -417,11 +417,12 @@ fn plan(m: &Media) -> Result<Plan> {
     let video = &m.video.samples;
     let mut order = Vec::with_capacity(video.len() + audio.len());
     let (mut vo, mut ao) = (Vec::with_capacity(video.len()), Vec::with_capacity(audio.len()));
-    let (mut body, mut until) = (0u64, video[0].dts);
-    while vo.len() < video.len() || ao.len() < audio.len() {
-        until += SECOND / 2;
+    let mut body = 0u64;
+    while let Some(next) = [video.get(vo.len()), audio.get(ao.len())].into_iter().flatten().map(|s| s.dts).min() {
+        // 大きく空いた所は一気に飛ばし、オーバーフローもしない
+        let until = next.saturating_add(SECOND / 2);
         for (samples, offsets) in [(video, &mut vo), (audio, &mut ao)] {
-            while let Some(s) = samples.get(offsets.len()).filter(|s| s.dts < until) {
+            while let Some(s) = samples.get(offsets.len()).filter(|s| s.dts <= until) {
                 offsets.push(body);
                 body += u64::from(s.size);
                 order.push(*s);
@@ -578,6 +579,54 @@ fn unscale(v: i64, scale: u32) -> Ticks {
     (i128::from(v) * i128::from(SECOND) / i128::from(scale.max(1))) as Ticks
 }
 
+/// `mp4a` の箱から AudioSpecificConfig（`esds` の tag 5）を取り出す。
+pub(crate) fn audio_config(entry: &[u8]) -> Option<&[u8]> {
+    let body = find(entry, b"mp4a")?;
+    let esds = find(body.get(28..)?, b"esds")?;
+    let mut b = esds.get(4..)?;
+    fn take<'a>(b: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
+        let tag = *b.first()?;
+        let mut rest = &b[1..];
+        let mut len = 0usize;
+        for _ in 0..4 {
+            let x = *rest.first()?;
+            rest = &rest[1..];
+            len = (len << 7) | usize::from(x & 0x7f);
+            if x & 0x80 == 0 {
+                let (data, after) = rest.split_at_checked(len)?;
+                *b = after;
+                return Some((tag, data));
+            }
+        }
+        None
+    }
+    let (3, mut es) = take(&mut b)? else { return None };
+    let flags = *es.get(2)?;
+    let mut skip = 3;
+    if flags & 0x80 != 0 {
+        skip += 2;
+    }
+    if flags & 0x40 != 0 {
+        skip += 1 + usize::from(*es.get(skip)?);
+    }
+    if flags & 0x20 != 0 {
+        skip += 2;
+    }
+    es = es.get(skip..)?;
+    while let Some((tag, data)) = take(&mut es) {
+        if tag == 4 {
+            let mut dec = data.get(13..)?;
+            while let Some((tag, asc)) = take(&mut dec) {
+                if tag == 5 {
+                    return Some(asc);
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
 /// `moov` にあるトラックの、サンプル以外の情報。
 struct Head {
     id: u32,
@@ -633,8 +682,17 @@ fn heads(moov: &[u8]) -> Result<Vec<(Head, &[u8])>> {
                 }
             }
         }
-        let hidden = path(trak, &[b"udta", HIDDEN]).unwrap_or_default().as_chunks::<16>().0;
-        let hidden = hidden.iter().filter_map(|c| Some((be64(c, 0)? as Ticks, be64(c, 8)? as Ticks))).collect();
+        let hidden = if video {
+            path(trak, &[b"udta", HIDDEN])
+                .unwrap_or_default()
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .filter_map(|c| Some((be64(c, 0)? as Ticks, be64(c, 8)? as Ticks)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let head = Head {
             id,
             video,
@@ -866,4 +924,40 @@ fn assemble(tracks: Vec<Head>, sources: Vec<Source>) -> Result<Media> {
 /// 目次の付いた1本の MP4 として読めるようにする。
 pub fn view(m: &Media) -> Result<Arc<Virtual>> {
     Ok(Arc::new(Virtual::new(m)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_config_ignores_bitrate_bytes() {
+        let aac_48k = mp4a(48_000, 2, 128_000, &[0x11, 0x90]);
+        assert_eq!(audio_config(&aac_48k), Some(&[0x11, 0x90][..]));
+        // ビットレート欄に偶然 0x11 0x90 が含まれていても、44.1kHz と見分ける
+        let aac_44k = mp4a(44_100, 2, 0x0011_9000, &[0x12, 0x10]);
+        assert_eq!(audio_config(&aac_44k), Some(&[0x12, 0x10][..]));
+        assert_eq!(audio_config(b"not an mp4a box"), None);
+    }
+
+    #[test]
+    fn plan_handles_huge_gaps_and_near_max_timestamps() {
+        let video = Track {
+            entry: Vec::new(),
+            timescale: VIDEO_SCALE,
+            samples: vec![
+                Sample { source: 0, offset: 0, size: 10, pts: 0, dts: 0, duration: SECOND / 60, key: true },
+                Sample { source: 0, offset: 10, size: 10, pts: Ticks::MAX - 10, dts: Ticks::MAX - 10, duration: 10, key: true },
+            ],
+        };
+        let audio = Track {
+            entry: Vec::new(),
+            timescale: 48_000,
+            samples: vec![Sample { source: 0, offset: 20, size: 5, pts: 0, dts: 0, duration: SECOND / 50, key: true }],
+        };
+        let m = Media { sources: vec![Arc::new(vec![0u8; 25])], video, audio: Some(audio), start: 0, end: Ticks::MAX, ..Default::default() };
+        let p = plan(&m).unwrap();
+        assert_eq!(p.order.len(), 3);
+        assert_eq!(p.body, 25);
+    }
 }

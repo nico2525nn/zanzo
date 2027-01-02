@@ -1365,6 +1365,31 @@ mod tests {
     }
 
     #[test]
+    fn long_span_stays_within_tile_limit_and_stale_batch_stops() {
+        let mut s = state();
+        let day = 24 * 3600 * S;
+        let video = Track {
+            samples: (0..2).map(|n| Sample { source: 0, offset: 0, size: 1, pts: n * day, dts: n * day, duration: S / 60, key: true }).collect(),
+            timescale: 90_000,
+            ..Default::default()
+        };
+        let m = Media { sources: vec![std::sync::Arc::new(vec![0u8; 1])], video, width: 1920, height: 1080, start: 0, end: day + S, ..Default::default() };
+        let mut r = Reel::new(Origin::Live, m, Format { width: 1920, height: 1080, ..Default::default() }, Vec::new(), day, false).unwrap();
+        r.flip();
+        r.glide(1.0);
+        let wide = r.next_tiles().unwrap();
+        assert!(wide.left.len() <= 11, "{}", wide.left.len());
+        // ほとんど重ならない範囲へ飛んだら、残りを待たずに止める
+        let r = reel(&mut s);
+        r.zoom(0.0, FILM.w, 0.2);
+        r.glide(1.0);
+        r.to_start();
+        let first = r.next_tiles().unwrap();
+        r.pan(0.9);
+        assert!(r.next_tiles().is_none() && first.stop.load(Relaxed));
+    }
+
+    #[test]
     fn the_ends_move_the_view() {
         let mut s = state();
         for _ in 0..5 {
